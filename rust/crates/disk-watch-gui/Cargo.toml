@@ -16,3 +16,4 @@ serde_json = { workspace = true }
 eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow"] }
 egui = "0.31"
 egui_plot = "0.31"
+chrono = { workspace = true }

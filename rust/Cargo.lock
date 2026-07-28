@@ -840,6 +840,7 @@ name = "disk-watch-gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "disk-watch-core",
  "eframe",
  "egui",

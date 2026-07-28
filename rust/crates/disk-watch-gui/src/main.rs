@@ -6,7 +6,7 @@ use disk_watch_core::{
     StatusSnapshot, APP_FULL_NAME, APP_NAME, IPC_ADDR,
 };
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
-use egui_plot::{Legend, Line, Plot, PlotPoints};
+use egui_plot::{Line, Plot, PlotPoints};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -128,7 +128,8 @@ fn int_after(s: &str, k: &str) -> Option<u32> {
 
 #[derive(Clone)]
 struct Sample {
-    t: f64,
+    /// Unix seconds (wall clock) for real time axis
+    t_unix: f64,
     write_mb: f64,
     read_mb: f64,
     tops_w: HashMap<String, f64>,
@@ -153,7 +154,6 @@ struct App {
     status: Option<StatusSnapshot>,
     err: Option<String>,
     last_poll: Instant,
-    t0: Instant,
     tab: Tab,
     wl_input: String,
     note: String,
@@ -178,7 +178,6 @@ impl Default for App {
             status: None,
             err: None,
             last_poll: Instant::now() - Duration::from_secs(5),
-            t0: Instant::now(),
             tab: Tab::Monitor,
             wl_input: String::new(),
             note: String::new(),
@@ -199,17 +198,15 @@ impl Default for App {
 
 impl App {
     fn push(&mut self, s: &StatusSnapshot) {
-        let t = self.t0.elapsed().as_secs_f64();
+        let t_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
         let mut tops_w = HashMap::new();
         let mut tops_r = HashMap::new();
         for p in s.top_writers.iter().take(TOP_N) {
             tops_w.insert(p.name.clone(), p.write_mb_s);
-            if p.write_mb_s > 0.01 && !self.series_w.contains(&p.name) && self.series_w.len() < TOP_N
-            {
-                self.series_w.push(p.name.clone());
-            }
         }
-        // Prefer real top_readers from daemon IPC
         let readers = if s.top_readers.is_empty() {
             s.top_writers.clone()
         } else {
@@ -217,13 +214,9 @@ impl App {
         };
         for p in readers.iter().take(TOP_N) {
             tops_r.insert(p.name.clone(), p.read_mb_s);
-            if p.read_mb_s > 0.05 && !self.series_r.contains(&p.name) && self.series_r.len() < TOP_N
-            {
-                self.series_r.push(p.name.clone());
-            }
         }
         self.hist.push_back(Sample {
-            t,
+            t_unix,
             write_mb: s.write_bps / (1024.0 * 1024.0),
             read_mb: s.read_bps / (1024.0 * 1024.0),
             tops_w,
@@ -232,10 +225,8 @@ impl App {
         while self.hist.len() > HIST {
             self.hist.pop_front();
         }
-        // re-rank series by recent peak every sample (avoid sticky dead lines)
-        if self.hist.len() % 15 == 0 {
-            self.rerank_series();
-        }
+        // Always re-rank so curves track current top apps
+        self.rerank_series();
 
         if let Some(raw) = &s.last_alert {
             if self.last_raw.as_ref() != Some(raw) {
@@ -408,31 +399,32 @@ fn section_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.add_space(8.0);
 }
 
-/// Stable time-series plot.
-/// X = seconds since the oldest sample in the buffer (0 = oldest, right = newest).
-/// Does NOT use wall-clock "now", so the chart only moves when new samples arrive.
+/// Legend drawn *above* the plot so it never covers curves.
+fn legend_row(ui: &mut egui::Ui, lines: &[(Color32, String, Vec<[f64; 2]>)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        for (color, name, _) in lines {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 3.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 1.0, *color);
+                ui.label(RichText::new(name).size(12.0).color(MUTED));
+            });
+        }
+    });
+}
+
+/// Wall-clock X axis (HH:mm:ss). Legend outside. Curves only change with new samples.
 fn plot_time(
     ui: &mut egui::Ui,
     id: &str,
     height: f32,
-    t0: f64,
-    t1: f64,
     lines: Vec<(Color32, String, Vec<[f64; 2]>)>,
     y_name: &str,
 ) {
-    let span = (t1 - t0).max(1.0);
-    let x_fmt = move |xm: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
-        let x = xm.value.clamp(0.0, span);
-        // label as age from the right edge (newest)
-        let age = span - x;
-        if age < 0.5 {
-            "现在".into()
-        } else if age < 60.0 {
-            format!("-{:.0}s", age)
-        } else {
-            format!("-{:.0}m", age / 60.0)
-        }
-    };
+    legend_row(ui, &lines);
+    ui.add_space(4.0);
+
     let y_fmt = |ym: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
         let v = ym.value;
         if v >= 100.0 {
@@ -443,6 +435,17 @@ fn plot_time(
             format!("{v:.2}")
         }
     };
+    let x_fmt = |xm: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
+        // xm.value is unix seconds
+        let secs = xm.value.floor() as i64;
+        chrono::DateTime::from_timestamp(secs, 0)
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| format!("{secs}"))
+    };
 
     Plot::new(id)
         .height(height)
@@ -450,34 +453,26 @@ fn plot_time(
         .allow_drag(false)
         .allow_scroll(false)
         .allow_boxed_zoom(false)
-        // Anchor X to the sample window [0, span]; Y grows with data
-        .include_x(0.0)
-        .include_x(span)
         .include_y(0.0)
-        .auto_bounds(egui::Vec2b::new(false, true))
-        .legend(
-            Legend::default()
-                .position(egui_plot::Corner::RightTop)
-                .text_style(egui::TextStyle::Small),
-        )
+        .auto_bounds(true)
+        // no built-in legend (we draw legend_row above so it never covers curves)
+        .show_axes([true, true])
+        .show_grid(true)
         .x_axis_label("时间")
         .y_axis_label(y_name)
         .x_axis_formatter(x_fmt)
         .y_axis_formatter(y_fmt)
-        .set_margin_fraction(Vec2::new(0.02, 0.08))
-        .show_axes([true, true])
-        .show_grid(true)
+        .set_margin_fraction(Vec2::new(0.02, 0.06))
         .show(ui, |plot_ui| {
             for (color, name, pts) in lines {
                 if pts.len() < 2 {
                     continue;
                 }
-                // x = t - t0 (oldest at left=0, newest at right=span)
-                let rel: PlotPoints = pts
+                let pp: PlotPoints = pts
                     .iter()
-                    .map(|p| [(p[0] - t0).clamp(0.0, span), p[1].max(0.0)])
+                    .map(|p| [p[0], p[1].max(0.0)])
                     .collect();
-                plot_ui.line(Line::new(rel).name(name).color(color).width(2.0));
+                plot_ui.line(Line::new(pp).name(name).color(color).width(2.0));
             }
         });
 }
@@ -616,14 +611,8 @@ impl App {
         }
 
         let s = self.status.clone().unwrap();
-        // Time window from actual buffer (stable; no crawling background)
-        let (t0, t1) = if let (Some(a), Some(b)) = (self.hist.front(), self.hist.back()) {
-            (a.t, b.t.max(a.t + 1.0))
-        } else {
-            (0.0, 60.0)
-        };
 
-        // KPI row: use columns so they always fit and share width equally
+        // KPI — equal columns, full width
         ui.columns(4, |cols| {
             let vals = [
                 (
@@ -649,7 +638,7 @@ impl App {
             for (i, (lab, val, unit, c)) in vals.into_iter().enumerate() {
                 cols[i].push_id(i, |ui| {
                     card().show(ui, |ui| {
-                        ui.set_min_height(56.0);
+                        ui.set_min_height(52.0);
                         ui.label(RichText::new(lab).size(12.0).color(MUTED));
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(val).size(20.0).strong().color(c));
@@ -661,20 +650,20 @@ impl App {
         });
 
         ui.add_space(12.0);
-
-        // Chart height scales with window so content fits better
-        let chart_h = (ui.available_height() * 0.22).clamp(120.0, 220.0);
+        let chart_h = (ui.available_height() * 0.20).clamp(130.0, 200.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "磁盘吞吐", "左侧更早 · 右侧最新 · 仅有新数据时更新");
-            let w_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t, p.write_mb]).collect();
-            let r_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t, p.read_mb]).collect();
+            section_title(ui, "磁盘吞吐", "横轴为真实时间");
+            let w_line: Vec<[f64; 2]> = self
+                .hist
+                .iter()
+                .map(|p| [p.t_unix, p.write_mb])
+                .collect();
+            let r_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t_unix, p.read_mb]).collect();
             plot_time(
                 ui,
                 "disk",
                 chart_h,
-                t0,
-                t1,
                 vec![
                     (RED, "写盘".into(), w_line),
                     (BLUE, "读盘".into(), r_line),
@@ -686,7 +675,7 @@ impl App {
         ui.add_space(12.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "进程写盘", "Top 写盘进程");
+            section_title(ui, "进程写盘", "Top 写盘");
             let lines: Vec<_> = self
                 .series_w
                 .iter()
@@ -695,22 +684,22 @@ impl App {
                     let pts: Vec<[f64; 2]> = self
                         .hist
                         .iter()
-                        .map(|p| [p.t, *p.tops_w.get(name).unwrap_or(&0.0)])
+                        .map(|p| [p.t_unix, *p.tops_w.get(name).unwrap_or(&0.0)])
                         .collect();
                     (color_i(i), name.clone(), pts)
                 })
                 .collect();
-            if lines.is_empty() {
+            if lines.len() < 1 || lines.iter().all(|(_, _, p)| p.len() < 2) {
                 ui.label(RichText::new("采集中…").color(MUTED));
             } else {
-                plot_time(ui, "pw", chart_h, t0, t1, lines, "MB/s");
+                plot_time(ui, "pw", chart_h, lines, "MB/s");
             }
         });
 
         ui.add_space(12.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "进程读盘", "Top 读盘进程");
+            section_title(ui, "进程读盘", "Top 读盘");
             let names = if self.series_r.is_empty() {
                 self.series_w.clone()
             } else {
@@ -723,32 +712,37 @@ impl App {
                     let pts: Vec<[f64; 2]> = self
                         .hist
                         .iter()
-                        .map(|p| [p.t, *p.tops_r.get(name).unwrap_or(&0.0)])
+                        .map(|p| [p.t_unix, *p.tops_r.get(name).unwrap_or(&0.0)])
                         .collect();
                     (color_i(i + 2), name.clone(), pts)
                 })
                 .collect();
-            if lines.is_empty() {
+            if lines.iter().all(|(_, _, p)| p.len() < 2) {
                 ui.label(RichText::new("采集中…").color(MUTED));
             } else {
-                plot_time(ui, "pr", chart_h, t0, t1, lines, "MB/s");
+                plot_time(ui, "pr", chart_h, lines, "MB/s");
             }
         });
 
         ui.add_space(12.0);
 
-        // Stack on narrow windows; side-by-side when wide enough
-        let wide = ui.available_width() >= 720.0;
-        if wide {
-            ui.columns(2, |cols| {
-                cols[0].push_id("proc_col", |ui| self.panel_procs(ui, &s));
-                cols[1].push_id("alert_col", |ui| self.panel_alerts(ui));
+        // Tight side-by-side: no large empty middle (use horizontal + fixed share)
+        let full = ui.available_width();
+        let gap = 12.0;
+        let half = ((full - gap) / 2.0).max(200.0);
+        ui.horizontal(|ui| {
+            ui.allocate_ui(Vec2::new(half, 0.0), |ui| {
+                ui.set_min_width(half);
+                ui.set_max_width(half);
+                self.panel_procs(ui, &s);
             });
-        } else {
-            self.panel_procs(ui, &s);
-            ui.add_space(12.0);
-            self.panel_alerts(ui);
-        }
+            ui.add_space(gap);
+            ui.allocate_ui(Vec2::new(half, 0.0), |ui| {
+                ui.set_min_width(half);
+                ui.set_max_width(half);
+                self.panel_alerts(ui);
+            });
+        });
     }
 
     fn panel_procs(&self, ui: &mut egui::Ui, s: &StatusSnapshot) {
