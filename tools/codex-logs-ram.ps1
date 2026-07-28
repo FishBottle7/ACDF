@@ -87,14 +87,16 @@ $marker = Join-Path $CodexHome '.acdf-logs-on-ram'
 $driveRoot = ('{0}:\' -f $Drive)
 
 function Resolve-EffectiveBackend {
-    if ($Backend -ne 'Auto') { return $Backend }
-    if (Get-Command imdisk -ErrorAction SilentlyContinue) { return 'ImDisk' }
+    if ($Backend -eq 'Dir') { return 'Dir' }
+    if ($Backend -eq 'ImDisk' -or $Backend -eq 'OSFMount') { return $Backend }
+    # Auto: real RAM only — never silently fall back to Dir (SSD wear)
     $osf = @(
         "${env:ProgramFiles}\OSFMount\OSFMount.com",
         "${env:ProgramFiles(x86)}\OSFMount\OSFMount.com"
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($osf) { return 'OSFMount' }
-    return 'Dir'
+    if (Get-Command imdisk -ErrorAction SilentlyContinue) { return 'ImDisk' }
+    throw 'No RAM disk tool (OSFMount/ImDisk). Run deploy-codex-protect.ps1 to winget-install OSFMount, or pass -Backend Dir for tests only.'
 }
 
 function Get-RamLogsDir {
@@ -433,32 +435,33 @@ function Uninstall-StartupTask {
 }
 
 function Show-Status {
-    $eff = Resolve-EffectiveBackend
-    $ramDir = Get-RamLogsDir $eff
+    $eff = $null
+    try { $eff = Resolve-EffectiveBackend } catch { $eff = "(none: $($_.Exception.Message))" }
+    $ramDir = if ($eff -is [string] -and $eff -notmatch '^\(none') { Get-RamLogsDir $eff } else { '(no backend)' }
     $os = Get-CimInstance Win32_OperatingSystem
     Write-Host ("RAM host: {0:N2} GB free / {1:N2} GB total" -f ($os.FreePhysicalMemory / 1MB), ($os.TotalVisibleMemorySize / 1MB)) -ForegroundColor Cyan
     Write-Host "Backend: $Backend -> effective $eff | SizeMB=$SizeMB CapMB=$CapMB"
     Write-Host "CodexHome: $CodexHome | running=$(Test-CodexRunning)"
     Write-Host "prefs: $(Test-Path -LiteralPath $prefsPath) | marker: $(Test-Path -LiteralPath $marker)"
-    Write-Host "store ready: $(Test-StoreReady $eff) | ramDir: $ramDir"
+    $ready = $false
+    try { if ($eff -is [string] -and $eff -notmatch '^\(none') { $ready = Test-StoreReady $eff } } catch {}
+    Write-Host "store ready: $ready | ramDir: $ramDir"
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Write-Host "startup task ${taskName}: $(if ($task) { $task.State } else { 'missing' })"
-    if ($eff -ne 'Dir') {
+    if ($eff -eq 'OSFMount' -or $eff -eq 'ImDisk') {
         Write-Host "Drive ${Drive}: exists=$(Test-Path -LiteralPath $driveRoot)"
     }
-    Write-Host ("RAM logs bytes: {0:N2} MB" -f ((Get-LogsTotalBytes $ramDir) / 1MB))
+    if ($ramDir -ne '(no backend)' -and (Test-Path -LiteralPath $ramDir)) {
+        Write-Host ("RAM logs bytes: {0:N2} MB" -f ((Get-LogsTotalBytes $ramDir) / 1MB))
+    }
     Write-Host 'logs_* CodexHome:'
     foreach ($f in (Get-LogFiles $CodexHome)) {
         $t = Get-LinkTarget $f.FullName
         $link = if ($t) { " -> $t" } else { '' }
         Write-Host ("  {0}  {1:N2} MB{2}" -f $f.Name, ($f.Length / 1MB), $link)
     }
-    Get-ChildItem -LiteralPath $CodexHome -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.PSIsContainer -and $_.Name -match '^logs_.*\.sqlite$' } |
-        ForEach-Object { Write-Host ("  {0}  [hard-shield DIR]" -f $_.Name) }
-    if ($eff -eq 'Dir') {
-        Write-Host ''
-        Write-Host 'NOTE: Dir backend does not stop SSD wear. Prefer: winget install PassMark.OSFMount' -ForegroundColor Yellow
+    if ("$eff" -eq 'Dir') {
+        Write-Host 'Dir = 仍写 SSD，不能防 TBW。' -ForegroundColor Red
     }
 }
 

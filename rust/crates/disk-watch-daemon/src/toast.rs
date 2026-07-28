@@ -127,7 +127,12 @@ pub fn show(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)
     );
 
     if let Err(e) = show_xml(&xml) {
-        warn!("native toast failed: {e}");
+        // Elevated session / Focus Assist / quiet hours often surface here
+        warn!("native toast failed (AUMID={AUMID}): {e}");
+        tracing::error!(
+            target: "acdf_toast",
+            "toast Show failed: {e} — check Focus Assist, elev. session, AUMID registration"
+        );
     }
 }
 

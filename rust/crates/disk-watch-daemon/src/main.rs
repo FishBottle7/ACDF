@@ -202,6 +202,41 @@ fn which_pwsh() -> String {
     "pwsh.exe".into()
 }
 
+/// Detect OSFMount / ImDisk and whether R: (default ACDF RAM letter) exists.
+fn detect_ram_tool() -> (String, bool) {
+    let osf = [
+        r"C:\Program Files\OSFMount\OSFMount.com",
+        r"C:\Program Files (x86)\OSFMount\OSFMount.com",
+    ]
+    .iter()
+    .any(|p| PathBuf::from(p).is_file());
+    let imdisk = which_in_path("imdisk.exe") || which_in_path("imdisk");
+    let tool = if osf {
+        "OSFMount".to_string()
+    } else if imdisk {
+        "ImDisk".to_string()
+    } else {
+        String::new()
+    };
+    let drive_ready = PathBuf::from(r"R:\").exists();
+    (tool, drive_ready)
+}
+
+fn which_in_path(name: &str) -> bool {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(';') {
+            if dir.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(dir).join(name);
+            if p.is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
     let mut g = match shared.lock() {
         Ok(g) => g,
@@ -217,6 +252,9 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             g.status.codex_auto_guard = g.cfg.codex_auto_guard;
             g.status.codex_logs_ram =
                 g.cfg.codex_logs_ram || codex_should_skip_hard_shield(&g.cfg.codex_home);
+            let (tool, drive) = detect_ram_tool();
+            g.status.ram_tool = tool;
+            g.status.ram_drive_ready = drive;
             g.status.codex_running = codex_process_running();
             g.status.codex_shielded = codex_is_shielded(&g.cfg.codex_home);
             g.status.etw_disk = g.cfg.etw_disk;
@@ -282,7 +320,7 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
                     g.status.codex_logs_ram = g.cfg.codex_logs_ram;
                     g.status.etw_disk = g.cfg.etw_disk;
                     let extra = if etw_changed {
-                        " · ETW 开关已写入，需重启 daemon 生效"
+                        " · etw_disk 已变（客户端可自动重启 daemon）"
                     } else {
                         ""
                     };
@@ -686,13 +724,13 @@ fn main() -> Result<()> {
                             AlertKind::Read => "扫盘",
                         };
                         let body = format!(
-                            "{:.1}MB/s 持续{}s\n{top_s}",
+                            "{:.1} MB/s · 已持续 ≥{}s\n{top_s}",
                             if o.kind == AlertKind::Write {
                                 o.avg_write_bps
                             } else {
                                 o.avg_read_bps
                             } / (1024.0 * 1024.0),
-                            o.duration_sec
+                            o.duration_sec.max(1)
                         );
                         // 加白 + 杀进程(PID+进程名, handler 会二次校验)
                         let self_pid = std::process::id();

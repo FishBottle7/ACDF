@@ -15,16 +15,14 @@ pub struct TickOutcome {
     pub avg_write_bps: f64,
     pub avg_read_bps: f64,
     pub avg_write_iops: f64,
+    /// Wall-clock seconds the condition was held (at least sustain_sec).
     pub duration_sec: u32,
-    /// Non-whitelisted top writers/readers (may be empty → still alert)
     pub tops: Vec<ProcessIo>,
     pub suppressed: bool,
 }
 
 #[derive(Debug)]
 pub struct AlertState {
-    write_hits: u32,
-    read_hits: u32,
     first_write: Option<DateTime<Utc>>,
     first_read: Option<DateTime<Utc>>,
     last_write_alert: Option<DateTime<Utc>>,
@@ -36,8 +34,6 @@ pub struct AlertState {
 impl AlertState {
     pub fn new() -> Self {
         Self {
-            write_hits: 0,
-            read_hits: 0,
             first_write: None,
             first_read: None,
             last_write_alert: None,
@@ -58,102 +54,116 @@ impl AlertState {
         let mut out = Vec::new();
         let now = snap.ts;
 
+        // Rolling average window ~ sustain period (in samples), min 2
+        let sample_ms = cfg.sample_period_ms().max(200) as u32;
+        let w_sustain = cfg.write_sustain_sec.max(1);
+        let r_sustain = cfg.read_sustain_sec.max(1);
+        let w_win = ((w_sustain * 1000) / sample_ms).max(2) as usize;
+        let r_win = ((r_sustain * 1000) / sample_ms).max(2) as usize;
+
         // --- write ---
-        let w_buf = cfg.write_sustain_sec.max(2);
         self.write_window.push(snap.clone());
-        while self.write_window.len() > w_buf as usize {
+        while self.write_window.len() > w_win {
             self.write_window.remove(0);
         }
         let avg_w = mean(self.write_window.iter().map(|s| s.write_bps));
         let avg_i = mean(self.write_window.iter().map(|s| s.write_iops));
         let avg_r_for_w = mean(self.write_window.iter().map(|s| s.read_bps));
 
-        if avg_w > cfg.write_bytes_threshold as f64 || avg_i > cfg.write_iops_threshold {
-            if self.write_hits == 0 {
+        let write_hot =
+            avg_w > cfg.write_bytes_threshold as f64 || avg_i > cfg.write_iops_threshold;
+        if write_hot {
+            if self.first_write.is_none() {
                 self.first_write = Some(now);
             }
-            self.write_hits += 1;
-            let dur = self
+            let held_ms = self
                 .first_write
-                .map(|t| (now - t).num_seconds().max(0) as u32)
+                .map(|t| (now - t).num_milliseconds().max(0) as u64)
                 .unwrap_or(0);
+            let held_sec = (held_ms / 1000) as u32;
             let cooled = self
                 .last_write_alert
                 .map(|t| (now - t).num_seconds() as u32 > cfg.cooldown_sec)
                 .unwrap_or(true);
 
-            if self.write_hits >= w_buf && cooled {
+            // Wall-clock sustain (not sample-count): need full sustain_sec of continuous heat
+            if held_ms >= u64::from(w_sustain) * 1000 && cooled {
                 let non_wl: Vec<_> = tops_write
                     .iter()
                     .filter(|p| !wl.contains(&p.name) && p.write_bps >= 0.1 * 1024.0 * 1024.0)
                     .cloned()
                     .collect();
-                let suppressed = !tops_write.is_empty()
-                    && tops_write.iter().all(|p| wl.contains(&p.name));
-                // Always set cooldown on suppress or alert
+                let suppressed =
+                    !tops_write.is_empty() && tops_write.iter().all(|p| wl.contains(&p.name));
                 self.last_write_alert = Some(now);
-                self.write_hits = 0;
+                self.first_write = None; // require re-hold after alert
                 out.push(TickOutcome {
                     kind: AlertKind::Write,
                     avg_write_bps: avg_w,
                     avg_read_bps: avg_r_for_w,
                     avg_write_iops: avg_i,
-                    duration_sec: dur,
-                    tops: if suppressed { tops_write.to_vec() } else { non_wl },
+                    duration_sec: held_sec.max(w_sustain),
+                    tops: if suppressed {
+                        tops_write.to_vec()
+                    } else {
+                        non_wl
+                    },
                     suppressed,
                 });
             }
         } else {
-            self.write_hits = 0;
             self.first_write = None;
         }
 
         // --- read (scan) ---
-        let r_buf = cfg.read_sustain_sec.max(2);
         self.read_window.push(snap.clone());
-        while self.read_window.len() > r_buf as usize {
+        while self.read_window.len() > r_win {
             self.read_window.remove(0);
         }
         let avg_r = mean(self.read_window.iter().map(|s| s.read_bps));
         let avg_w2 = mean(self.read_window.iter().map(|s| s.write_bps));
         let ratio = avg_r / avg_w2.max(1.0);
 
-        if avg_r > cfg.read_bytes_threshold as f64 && ratio >= cfg.read_write_ratio {
-            if self.read_hits == 0 {
+        let read_hot = avg_r > cfg.read_bytes_threshold as f64 && ratio >= cfg.read_write_ratio;
+        if read_hot {
+            if self.first_read.is_none() {
                 self.first_read = Some(now);
             }
-            self.read_hits += 1;
-            let dur = self
+            let held_ms = self
                 .first_read
-                .map(|t| (now - t).num_seconds().max(0) as u32)
+                .map(|t| (now - t).num_milliseconds().max(0) as u64)
                 .unwrap_or(0);
+            let held_sec = (held_ms / 1000) as u32;
             let cooled = self
                 .last_read_alert
                 .map(|t| (now - t).num_seconds() as u32 > cfg.cooldown_sec)
                 .unwrap_or(true);
 
-            if self.read_hits >= r_buf && cooled {
+            if held_ms >= u64::from(r_sustain) * 1000 && cooled {
                 let non_wl: Vec<_> = tops_read
                     .iter()
                     .filter(|p| !wl.contains(&p.name) && p.read_bps >= 0.1 * 1024.0 * 1024.0)
                     .cloned()
                     .collect();
-                let suppressed = !tops_read.is_empty()
-                    && tops_read.iter().all(|p| wl.contains(&p.name));
+                let suppressed =
+                    !tops_read.is_empty() && tops_read.iter().all(|p| wl.contains(&p.name));
                 self.last_read_alert = Some(now);
-                self.read_hits = 0;
+                self.first_read = None;
                 out.push(TickOutcome {
                     kind: AlertKind::Read,
                     avg_write_bps: avg_w2,
                     avg_read_bps: avg_r,
                     avg_write_iops: 0.0,
-                    duration_sec: dur,
-                    tops: if suppressed { tops_read.to_vec() } else { non_wl },
+                    duration_sec: held_sec.max(r_sustain),
+                    tops: if suppressed {
+                        tops_read.to_vec()
+                    } else {
+                        non_wl
+                    },
                     suppressed,
                 });
             }
         } else {
-            self.read_hits = 0;
             self.first_read = None;
         }
 

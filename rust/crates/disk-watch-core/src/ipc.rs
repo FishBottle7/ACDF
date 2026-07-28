@@ -133,6 +133,12 @@ pub struct StatusSnapshot {
     pub codex_auto_guard: bool,
     #[serde(default)]
     pub codex_logs_ram: bool,
+    /// "OSFMount" | "ImDisk" | "" if none installed
+    #[serde(default)]
+    pub ram_tool: String,
+    /// True if preferred RAM volume (e.g. R:) is mounted
+    #[serde(default)]
+    pub ram_drive_ready: bool,
     #[serde(default)]
     pub codex_running: bool,
     #[serde(default)]

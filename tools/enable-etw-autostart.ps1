@@ -1,24 +1,64 @@
-# Enable/disable permanent elevated autostart for experimental ETW.
-# Mechanism: Scheduled Task "ACDF-Monitor" with RunLevel=Highest.
-#   - Register once with Admin (UAC prompt once)
-#   - Every logon: task runs elevated → no more UAC
+# Permanent elevated autostart for ETW (task ACDF-Monitor RunLevel Highest).
+# GUI calls this elevated once; later logons need no UAC.
 #
-#   pwsh -File tools\enable-etw-autostart.ps1
-#   pwsh -File tools\enable-etw-autostart.ps1 -Off
+#   pwsh -File tools\enable-etw-autostart.ps1 [-Off] [-Silent] [-DaemonPath path] [-ResultFile path]
 
 [CmdletBinding()]
-param([switch]$Off)
+param(
+    [switch]$Off,
+    [switch]$Silent,
+    [string]$DaemonPath = '',
+    [string]$ResultFile = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $taskName = 'ACDF-Monitor'
 $cfgDir = Join-Path $env:LOCALAPPDATA 'ACDF'
 $cfgPath = Join-Path $cfgDir 'config.json'
-$daemonRelease = Join-Path $root 'rust\target\release\acdf-daemon.exe'
-$daemonDebug = Join-Path $root 'rust\target\debug\acdf-daemon.exe'
-$daemon = if (Test-Path $daemonRelease) { $daemonRelease } elseif (Test-Path $daemonDebug) { $daemonDebug } else { $null }
+if (-not $ResultFile) {
+    $ResultFile = Join-Path $env:TEMP 'acdf-etw-autostart-result.txt'
+}
 
-function Merge-EtwConfig([bool]$on) {
+function Write-Info([string]$m) {
+    if (-not $Silent) { Write-Host $m }
+}
+
+function Write-Result([string]$status, [string]$message) {
+    $line = "$status|$message"
+    try {
+        Set-Content -LiteralPath $ResultFile -Value $line -Encoding UTF8 -Force
+    } catch {}
+    if (-not $Silent) { Write-Host $line }
+}
+
+try {
+    $daemon = $null
+    if ($DaemonPath -and (Test-Path -LiteralPath $DaemonPath)) {
+        $daemon = (Resolve-Path -LiteralPath $DaemonPath).Path
+    } else {
+        foreach ($c in @(
+            (Join-Path $root 'rust\target\release\acdf-daemon.exe'),
+            (Join-Path $root 'rust\target\debug\acdf-daemon.exe')
+        )) {
+            if (Test-Path -LiteralPath $c) {
+                $daemon = (Resolve-Path -LiteralPath $c).Path
+                break
+            }
+        }
+    }
+    if (-not $daemon) {
+        throw "acdf-daemon.exe not found"
+    }
+
+    $wd = Split-Path $daemon -Parent
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).
+        IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) {
+        throw "not elevated (need Admin / UAC)"
+    }
+
+    # Merge config
     if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
     $obj = [ordered]@{}
     if (Test-Path $cfgPath) {
@@ -27,58 +67,36 @@ function Merge-EtwConfig([bool]$on) {
             foreach ($p in $old.PSObject.Properties) { $obj[$p.Name] = $p.Value }
         } catch {}
     }
-    $obj['etw_disk'] = [bool]$on
+    $etwOn = -not $Off
+    $obj['etw_disk'] = [bool]$etwOn
     if (-not $obj.Contains('sample_interval_ms')) { $obj['sample_interval_ms'] = 500 }
     ($obj | ConvertTo-Json) | Set-Content $cfgPath -Encoding UTF8
-    Write-Host "config etw_disk=$on → $cfgPath"
-}
 
-function Register-Task([string]$RunLevel) {
-    if (-not $daemon) { throw "acdf-daemon.exe not found — build release first" }
-    $wd = Split-Path $daemon -Parent
-    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).
-        IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $runLevel = if ($etwOn) { 'Highest' } else { 'Limited' }
+    $user = $env:USERNAME
 
-    $body = @"
-`$ErrorActionPreference = 'Stop'
-`$taskName = '$taskName'
-`$daemon = '$($daemon -replace "'","''")'
-`$wd = '$($wd -replace "'","''")'
-`$user = '$env:USERNAME'
-if (Get-ScheduledTask -TaskName `$taskName -EA SilentlyContinue) {
-  Unregister-ScheduledTask -TaskName `$taskName -Confirm:`$false
-}
-`$action = New-ScheduledTaskAction -Execute `$daemon -WorkingDirectory `$wd
-`$trigger = New-ScheduledTaskTrigger -AtLogOn -User "`$env:USERDOMAIN\`$user"
-`$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-`$principal = New-ScheduledTaskPrincipal -UserId `$user -LogonType Interactive -RunLevel $RunLevel
-Register-ScheduledTask -TaskName `$taskName -Action `$action -Trigger `$trigger -Settings `$settings -Principal `$principal -Force | Out-Null
-Get-Process acdf-daemon -EA SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 400
-Start-ScheduledTask -TaskName `$taskName -EA SilentlyContinue
-"@
-    $tmp = Join-Path $env:TEMP "acdf-task-$RunLevel.ps1"
-    Set-Content -LiteralPath $tmp -Value $body -Encoding UTF8
-
-    if ($RunLevel -eq 'Highest' -and -not $isAdmin) {
-        Write-Host "Requesting Admin once to register Highest task (then no more UAC on logon)…" -ForegroundColor Cyan
-        Start-Process pwsh -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$tmp) -Wait
-    } else {
-        & pwsh -NoProfile -ExecutionPolicy Bypass -File $tmp
+    if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
     }
+    $action = New-ScheduledTaskAction -Execute $daemon -WorkingDirectory $wd
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$user"
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $runLevel
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+        -Settings $settings -Principal $principal -Force | Out-Null
 
-    $t = Get-ScheduledTask -TaskName $taskName -EA SilentlyContinue
-    if (-not $t) { throw "Task $taskName missing after register" }
-    Write-Host "OK: $taskName RunLevel=$($t.Principal.RunLevel) State=$($t.State)" -ForegroundColor Green
+    Get-Process acdf-daemon -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 600
+    Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 800
+
+    $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if (-not $t) { throw "task missing after register" }
+
+    Write-Result 'OK' "RunLevel=$($t.Principal.RunLevel);etw_disk=$etwOn;daemon=$daemon"
 }
-
-if ($Off) {
-    Merge-EtwConfig $false
-    Register-Task 'Limited'
-    Write-Host "ETW autostart off. Daemon runs as normal user."
-} else {
-    Merge-EtwConfig $true
-    Register-Task 'Highest'
-    Write-Host "ETW autostart on. Logon starts elevated daemon without UAC."
-    Write-Host "About page / log should show DiskIO session when admin token works."
+catch {
+    Write-Result 'ERR' ($_.Exception.Message)
+    exit 1
 }

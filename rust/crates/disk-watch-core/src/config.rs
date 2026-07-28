@@ -57,6 +57,7 @@ impl Default for Config {
             write_sustain_sec: 3,
             read_bytes_threshold: 50 * 1024 * 1024,
             read_write_ratio: 5.0,
+            // wall-clock seconds of continuous high read before alert
             read_sustain_sec: 3,
             sample_interval_ms: 500,
             sample_interval_sec: 0,

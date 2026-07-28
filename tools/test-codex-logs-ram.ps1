@@ -34,6 +34,7 @@ try {
     'state' | Set-Content (Join-Path $codexHome 'state_5.sqlite') -Encoding utf8
 
     Write-Host '-- Enable Dir backend'
+    # Dir is test-only (SSD); production deploy refuses Dir without -AllowDir
     & pwsh -NoProfile -ExecutionPolicy Bypass -File $ramScript `
         -Enable -Backend Dir -StoreRoot $store -CodexHome $codexHome -BackupRoot $backup `
         -SizeMB 50 -CapMB 40

@@ -2,18 +2,24 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use disk_watch_core::{
-    codex_is_shielded, codex_list_candidates, codex_list_shielded, codex_restore_latest,
-    codex_shield, Config, RankSnapshot, Request, Response, StatusSnapshot, APP_FULL_NAME,
-    APP_NAME, IPC_ADDR,
+    Config, RankSnapshot, Request, Response, StatusSnapshot, APP_FULL_NAME, APP_NAME, IPC_ADDR,
 };
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant};
+
+/// Background daemon restart / elevate finished.
+struct DaemonJobDone {
+    note: String,
+    settings_note: String,
+}
 
 /// Visible sliding window (seconds). Older samples are dropped — no axis squeeze.
 const WINDOW_SEC: f64 = 180.0;
@@ -36,15 +42,24 @@ const PURPLE: Color32 = Color32::from_rgb(147, 51, 234);
 const CYAN: Color32 = Color32::from_rgb(8, 145, 178);
 
 fn rpc(req: Request) -> Result<Response, String> {
+    rpc_timeout(req, Duration::from_secs(2), Duration::from_secs(3))
+}
+
+/// Long ops (deploy winget/RAM disk) need multi-minute read timeout.
+fn rpc_timeout(
+    req: Request,
+    connect: Duration,
+    read: Duration,
+) -> Result<Response, String> {
     let mut s = TcpStream::connect_timeout(
         &IPC_ADDR
             .parse::<std::net::SocketAddr>()
             .map_err(|e| e.to_string())?,
-        Duration::from_millis(600),
+        connect,
     )
     .map_err(|e| format!("offline: {e}"))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(read));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     writeln!(
         s,
         "{}",
@@ -56,6 +71,31 @@ fn rpc(req: Request) -> Result<Response, String> {
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     serde_json::from_str(line.trim()).map_err(|e| e.to_string())
+}
+
+fn detect_ram_tool_local() -> (String, bool) {
+    let osf = [
+        r"C:\Program Files\OSFMount\OSFMount.com",
+        r"C:\Program Files (x86)\OSFMount\OSFMount.com",
+    ]
+    .iter()
+    .any(|p| PathBuf::from(p).is_file());
+    let imdisk = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(';')
+        .any(|d| {
+            !d.is_empty()
+                && (PathBuf::from(d).join("imdisk.exe").is_file()
+                    || PathBuf::from(d).join("imdisk").is_file())
+        });
+    let tool = if osf {
+        "OSFMount".into()
+    } else if imdisk {
+        "ImDisk".into()
+    } else {
+        String::new()
+    };
+    (tool, PathBuf::from(r"R:\").exists())
 }
 
 fn find_daemon() -> Option<PathBuf> {
@@ -71,6 +111,24 @@ fn find_daemon() -> Option<PathBuf> {
         v.push(m.join("../../target/release").join(name));
         v.push(m.join("../../target/debug").join(name));
     }
+    v.into_iter().find(|p| p.is_file())
+}
+
+/// Repo `tools/enable-etw-autostart.ps1` (permanent Highest logon task).
+fn find_etw_autostart_script() -> Option<PathBuf> {
+    let mut v = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            v.push(d.join("enable-etw-autostart.ps1"));
+            v.push(d.join("tools").join("enable-etw-autostart.ps1"));
+            // release/ → target/ → rust/ → DiskWatch/
+            v.push(d.join("../../../tools/enable-etw-autostart.ps1"));
+            v.push(d.join("../../../../tools/enable-etw-autostart.ps1"));
+        }
+    }
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    v.push(m.join("../../../tools/enable-etw-autostart.ps1"));
+    v.push(m.join("../../tools/enable-etw-autostart.ps1"));
     v.into_iter().find(|p| p.is_file())
 }
 
@@ -99,7 +157,7 @@ fn human_alert(raw: &str) -> (String, String) {
         }
     }
     if let Some(d) = dur {
-        parts.push(format!("持续 {d}s"));
+        parts.push(format!("≥{d}s"));
     }
     let head = parts.join(" · ");
     let detail = raw
@@ -170,9 +228,6 @@ struct App {
     tab: Tab,
     wl_input: String,
     note: String,
-    codex_files: Vec<PathBuf>,
-    ask_shield: bool,
-    ask_restore: bool,
     ask_deploy_protect: bool,
     ask_undeploy_protect: bool,
     deploy_busy: bool,
@@ -183,6 +238,12 @@ struct App {
     settings: Config,
     settings_dirty: bool,
     settings_note: String,
+    /// Non-blocking daemon restart/elevate (keeps UI responsive, no console flash)
+    daemon_job_rx: Option<Receiver<DaemonJobDone>>,
+    daemon_job_busy: bool,
+    daemon_job_started: Option<Instant>,
+    /// Background DeployCodexProtect (winget can take minutes — must not block UI thread)
+    protect_job_rx: Option<Receiver<(bool, Result<Response, String>)>>,
     hist: VecDeque<Sample>,
     series_w: Vec<String>,
     series_r: Vec<String>,
@@ -206,9 +267,6 @@ impl Default for App {
             tab: Tab::Monitor,
             wl_input: String::new(),
             note: String::new(),
-            codex_files: codex_list_candidates(&cfg.codex_home),
-            ask_shield: false,
-            ask_restore: false,
             ask_deploy_protect: false,
             ask_undeploy_protect: false,
             deploy_busy: false,
@@ -217,6 +275,10 @@ impl Default for App {
             settings: cfg.clone(),
             settings_dirty: false,
             settings_note: String::new(),
+            daemon_job_rx: None,
+            daemon_job_busy: false,
+            daemon_job_started: None,
+            protect_job_rx: None,
             cfg,
             hist: VecDeque::with_capacity(HIST + 2),
             series_w: Vec::new(),
@@ -378,26 +440,462 @@ impl App {
             self.note = "监控已在运行".into();
             return;
         }
-        let Some(exe) = find_daemon() else {
-            self.note = "未找到 acdf-daemon.exe".into();
-            return;
-        };
-        match Command::new(&exe)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        match spawn_daemon_process() {
             Ok(c) => {
                 self.child = Some(c);
                 self.note = "已启动".into();
-                std::thread::sleep(Duration::from_millis(350));
                 self.last_poll = Instant::now() - Duration::from_secs(5);
             }
-            Err(e) => self.note = format!("启动失败: {e}"),
+            Err(e) => self.note = e,
         }
     }
 
+    /// If offline, start a normal-user daemon (ETW may soft-fail). Never leave UI without backend.
+    fn ensure_daemon_online(&mut self) {
+        if self.daemon_job_busy {
+            return;
+        }
+        if rpc(Request::Ping).is_ok() {
+            return;
+        }
+        match spawn_daemon_process() {
+            Ok(c) => {
+                self.child = Some(c);
+                self.last_poll = Instant::now() - Duration::from_secs(5);
+                if self.note.is_empty() || self.note.contains("离线") {
+                    self.note = "已自动启动 daemon".into();
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn finish_daemon_job(&mut self, done: DaemonJobDone) {
+        self.daemon_job_rx = None;
+        self.daemon_job_busy = false;
+        self.daemon_job_started = None;
+        self.child = None;
+        self.note = done.note;
+        self.settings_note = done.settings_note;
+        // Always bring daemon back if still offline (UAC cancel / timeout / script error)
+        if rpc(Request::Ping).is_err() {
+            let _ = spawn_daemon_process().map(|c| {
+                self.child = Some(c);
+            });
+        }
+        self.last_poll = Instant::now() - Duration::from_secs(5);
+        // one deferred poll next frame — avoid blocking UI thread
+        self.poll();
+        if let Some(s) = &self.status {
+            if s.etw_active {
+                self.settings_note = format!("ETW 运行中 · 事件 {}", s.etw_events);
+                if !self.note.contains("ETW") {
+                    self.note = "daemon 在线 · ETW 运行中".into();
+                }
+            } else if self.cfg.etw_disk && !s.running {
+                // ignore
+            } else if self.cfg.etw_disk && !s.etw_active {
+                let extra = s
+                    .etw_error
+                    .clone()
+                    .unwrap_or_else(|| "需管理员任务才能开 ETW".into());
+                if self.settings_note.len() < 8 {
+                    self.settings_note = extra;
+                }
+            }
+        }
+    }
+
+    fn poll_daemon_job(&mut self) {
+        // Safety: never stick busy forever (was freezing UI + leaving daemon dead)
+        if self.daemon_job_busy {
+            if let Some(t0) = self.daemon_job_started {
+                if t0.elapsed() > Duration::from_secs(70) {
+                    self.finish_daemon_job(DaemonJobDone {
+                        note: "操作超时 · 已尝试恢复 daemon".into(),
+                        settings_note: "UAC 可能被取消。daemon 已用普通权限拉起（ETW 可能仍关）"
+                            .into(),
+                    });
+                    return;
+                }
+            }
+        }
+        let Some(rx) = self.daemon_job_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(done) => self.finish_daemon_job(done),
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.finish_daemon_job(DaemonJobDone {
+                    note: "后台任务异常结束 · 已恢复 daemon".into(),
+                    settings_note: "请重试保存，或手动启动服务".into(),
+                });
+            }
+        }
+    }
+
+    /// One-click: UAC once → write Highest/Limited logon task → start daemon. No manual steps.
+    fn begin_etw_permanent_autostart(&mut self, enable: bool) {
+        if self.daemon_job_busy {
+            return;
+        }
+        self.daemon_job_busy = true;
+        self.daemon_job_started = Some(Instant::now());
+        self.note = if enable {
+            "正在自动配置 ETW（请允许 UAC）…".into()
+        } else {
+            "正在关闭 ETW 自启…".into()
+        };
+        self.settings_note = "后台处理中，界面可继续用。".into();
+        let (tx, rx) = mpsc::channel();
+        self.daemon_job_rx = Some(rx);
+        let daemon = find_daemon();
+        thread::spawn(move || {
+            let result_path = std::env::temp_dir().join("acdf-etw-autostart-result.txt");
+            let _ = std::fs::remove_file(&result_path);
+
+            let ensure_online = || {
+                if rpc(Request::Ping).is_err() {
+                    let _ = spawn_daemon_process();
+                    thread::sleep(Duration::from_millis(600));
+                }
+            };
+
+            let Some(daemon) = daemon else {
+                ensure_online();
+                let _ = tx.send(DaemonJobDone {
+                    note: "未找到 acdf-daemon.exe".into(),
+                    settings_note: "请先 cargo build --release".into(),
+                });
+                return;
+            };
+
+            // Self-contained temp script (no fragile multi-arg ShellExecute)
+            let setup_ps1 = match write_etw_setup_temp_script(enable, &daemon, &result_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    ensure_online();
+                    let _ = tx.send(DaemonJobDone {
+                        note: "无法生成配置脚本".into(),
+                        settings_note: e,
+                    });
+                    return;
+                }
+            };
+
+            let launched = run_powershell_script_elevated(&setup_ps1);
+            if !launched {
+                ensure_online();
+                let _ = tx.send(DaemonJobDone {
+                    note: "需要管理员权限".into(),
+                    settings_note: "UAC 未允许。请再点保存并在弹窗点「是」。".into(),
+                });
+                return;
+            }
+
+            let mut status_line: Option<String> = None;
+            for _ in 0..100 {
+                thread::sleep(Duration::from_millis(400));
+                if let Ok(raw) = std::fs::read_to_string(&result_path) {
+                    let raw = raw.trim().to_string();
+                    if raw.starts_with("OK|") || raw.starts_with("ERR|") {
+                        status_line = Some(raw);
+                        break;
+                    }
+                }
+            }
+
+            let (note, settings_note) = match status_line.as_deref() {
+                Some(line) if line.starts_with("OK|") => {
+                    for _ in 0..50 {
+                        thread::sleep(Duration::from_millis(200));
+                        if rpc(Request::Ping).is_ok() {
+                            break;
+                        }
+                    }
+                    ensure_online();
+                    let st = rpc(Request::Status).ok().and_then(|r| r.status);
+                    if enable {
+                        if st.as_ref().map(|s| s.etw_active).unwrap_or(false) {
+                            (
+                                "ETW 已自动配置并运行".into(),
+                                format!(
+                                    "登录最高权限自启已开 · 事件 {}",
+                                    st.as_ref().map(|s| s.etw_events).unwrap_or(0)
+                                ),
+                            )
+                        } else {
+                            (
+                                "自启任务已写好".into(),
+                                format!(
+                                    "daemon 在线；ETW 会话：{}",
+                                    st.and_then(|s| s.etw_error)
+                                        .unwrap_or_else(|| "启动中，稍候看状态".into())
+                                ),
+                            )
+                        }
+                    } else {
+                        (
+                            "ETW 已关闭".into(),
+                            "已改回普通用户自启".into(),
+                        )
+                    }
+                }
+                Some(line) if line.starts_with("ERR|") => {
+                    ensure_online();
+                    (
+                        "自动配置失败".into(),
+                        line.trim_start_matches("ERR|").to_string(),
+                    )
+                }
+                _ => {
+                    ensure_online();
+                    (
+                        "未完成（可能未点 UAC）".into(),
+                        "请再保存一次，弹窗出现时点「是」。服务已保持在线。".into(),
+                    )
+                }
+            };
+            let _ = std::fs::remove_file(&result_path);
+            let _ = std::fs::remove_file(&setup_ps1);
+            let _ = tx.send(DaemonJobDone {
+                note,
+                settings_note,
+            });
+        });
+    }
+}
+
+fn spawn_daemon_process() -> Result<Child, String> {
+    let exe = find_daemon().ok_or_else(|| "未找到 acdf-daemon.exe".to_string())?;
+    Command::new(&exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动失败: {e}"))
+}
+
+fn kill_daemon_processes_silent() {
+    #[cfg(windows)]
+    {
+        terminate_by_exe_name("acdf-daemon.exe");
+        terminate_by_exe_name("disk-watch-daemon.exe");
+    }
+}
+
+#[cfg(windows)]
+fn terminate_by_exe_name(exe_name: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let raw = pe.szExeFile;
+                let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                let name = String::from_utf16_lossy(&raw[..len]);
+                if name.eq_ignore_ascii_case(exe_name) {
+                    if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pe.th32ProcessID) {
+                        let _ = TerminateProcess(h, 1);
+                        let _ = CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+}
+
+/// Silent UAC: ShellExecuteW "runas" — no console flash.
+#[cfg(windows)]
+fn shell_execute_runas(file: &Path, args: &str, work_dir: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let file_w: Vec<u16> = file
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_w: Vec<u16> = work_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let op: Vec<u16> = "runas\0".encode_utf16().collect();
+    unsafe {
+        let ret = ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR(args_w.as_ptr()),
+            PCWSTR(dir_w.as_ptr()),
+            SW_HIDE,
+        );
+        ret.0 as isize > 32
+    }
+}
+
+#[cfg(windows)]
+fn elevate_daemon_shellexecute() -> bool {
+    let Some(exe) = find_daemon() else {
+        return false;
+    };
+    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+    shell_execute_runas(&exe, "", dir)
+}
+
+fn find_powershell_host() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for d in path.split(';') {
+            if d.is_empty() {
+                continue;
+            }
+            for name in ["pwsh.exe", "powershell.exe"] {
+                let p = PathBuf::from(d).join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Temp self-contained setup script so elevation only needs `-File path` (reliable).
+fn write_etw_setup_temp_script(
+    enable: bool,
+    daemon: &Path,
+    result_file: &Path,
+) -> Result<PathBuf, String> {
+    let daemon_s = daemon.display().to_string().replace('\'', "''");
+    let wd = daemon
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| ".".into())
+        .replace('\'', "''");
+    let result_s = result_file.display().to_string().replace('\'', "''");
+    let cfg_dir = dirs_next_data_local()
+        .unwrap_or_else(|| PathBuf::from(r".\ACDF-data"))
+        .join("ACDF");
+    let cfg_path = cfg_dir.join("config.json");
+    let cfg_dir_s = cfg_dir.display().to_string().replace('\'', "''");
+    let cfg_path_s = cfg_path.display().to_string().replace('\'', "''");
+    let etw = if enable { "$true" } else { "$false" };
+    let run_level = if enable { "Highest" } else { "Limited" };
+    let body = format!(
+        r#"$ErrorActionPreference = 'Stop'
+$ResultFile = '{result_s}'
+function Write-Result([string]$s,[string]$m) {{
+  Set-Content -LiteralPath $ResultFile -Value ($s + '|' + $m) -Encoding utf8 -Force
+}}
+try {{
+  $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $p = [Security.Principal.WindowsPrincipal]::new($id)
+  if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
+    throw 'not elevated'
+  }}
+  $daemon = '{daemon_s}'
+  $wd = '{wd}'
+  $cfgDir = '{cfg_dir_s}'
+  $cfgPath = '{cfg_path_s}'
+  if (-not (Test-Path -LiteralPath $cfgDir)) {{ New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }}
+  $obj = [ordered]@{{}}
+  if (Test-Path -LiteralPath $cfgPath) {{
+    try {{
+      $old = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+      foreach ($prop in $old.PSObject.Properties) {{ $obj[$prop.Name] = $prop.Value }}
+    }} catch {{}}
+  }}
+  $obj['etw_disk'] = {etw}
+  if (-not $obj.Contains('sample_interval_ms')) {{ $obj['sample_interval_ms'] = 500 }}
+  ($obj | ConvertTo-Json) | Set-Content -LiteralPath $cfgPath -Encoding UTF8
+  $taskName = 'ACDF-Monitor'
+  $user = $env:USERNAME
+  if (Get-ScheduledTask -TaskName $taskName -EA SilentlyContinue) {{
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+  }}
+  $action = New-ScheduledTaskAction -Execute $daemon -WorkingDirectory $wd
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$user"
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel {run_level}
+  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+  Get-Process acdf-daemon -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
+  Start-Sleep -Milliseconds 700
+  Start-ScheduledTask -TaskName $taskName -EA SilentlyContinue
+  Start-Sleep -Milliseconds 1000
+  $t = Get-ScheduledTask -TaskName $taskName -EA SilentlyContinue
+  if (-not $t) {{ throw 'task missing' }}
+  Write-Result 'OK' ("RunLevel=" + $t.Principal.RunLevel + ';etw={etw}')
+}} catch {{
+  Write-Result 'ERR' $_.Exception.Message
+  exit 1
+}}
+"#
+    );
+    let path = std::env::temp_dir().join(format!(
+        "acdf-etw-setup-{}.ps1",
+        std::process::id()
+    ));
+    std::fs::write(&path, body).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn dirs_next_data_local() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+}
+
+#[cfg(windows)]
+fn run_powershell_script_elevated(script: &Path) -> bool {
+    let dir = script.parent().unwrap_or_else(|| Path::new("."));
+    let Some(host) = find_powershell_host() else {
+        return false;
+    };
+    // Only -File <absolute path> — avoids arg parsing bugs with multi switches
+    let args = format!(
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
+        script.display()
+    );
+    shell_execute_runas(&host, &args, dir)
+}
+
+#[cfg(not(windows))]
+fn run_powershell_script_elevated(_script: &Path) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn elevate_daemon_shellexecute() -> bool {
+    false
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -737,9 +1235,19 @@ fn plot_time(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_daemon_job();
+        self.poll_protect_job();
         let before = self.hist.len();
+        // Keep charts/status alive even during UAC job (was freezing + showing offline)
         self.poll();
-        let repaint = Duration::from_millis(self.cfg.sample_period_ms().max(200));
+        if self.status.is_none() && !self.daemon_job_busy {
+            self.ensure_daemon_online();
+        }
+        let repaint = if self.daemon_job_busy || self.deploy_busy {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_millis(self.cfg.sample_period_ms().max(200))
+        };
         ctx.request_repaint_after(repaint);
         if self.hist.len() != before {
             ctx.request_repaint();
@@ -1256,13 +1764,6 @@ impl App {
     }
 
     fn page_codex(&mut self, ui: &mut egui::Ui) {
-        let shielded = codex_list_shielded(&self.cfg.codex_home);
-        let is_on = codex_is_shielded(&self.cfg.codex_home);
-        let auto = self
-            .status
-            .as_ref()
-            .map(|s| s.codex_auto_guard)
-            .unwrap_or(self.cfg.codex_auto_guard);
         let logs_ram = self
             .status
             .as_ref()
@@ -1273,150 +1774,95 @@ impl App {
             .as_ref()
             .map(|s| s.codex_running)
             .unwrap_or(false);
+        let (ram_tool, ram_drive) = self
+            .status
+            .as_ref()
+            .map(|s| (s.ram_tool.clone(), s.ram_drive_ready))
+            .unwrap_or_else(|| (String::new(), false));
+        // offline fallback probe (same paths as daemon)
+        let (ram_tool, ram_drive) = if self.status.is_none() {
+            detect_ram_tool_local()
+        } else {
+            (ram_tool, ram_drive)
+        };
+
         card().show(ui, |ui| {
-            section_title(
-                ui,
-                "Codex 防护（一键）",
-                "logs 转存储 + 包装 codex 启动 · 不碰 state_*",
-            );
+            section_title(ui, "Codex", "");
+            ui.horizontal(|ui| {
+                let st = if running {
+                    ("Codex 运行中", GREEN)
+                } else {
+                    ("Codex 未运行", MUTED)
+                };
+                ui.label(RichText::new(st.0).size(12.0).color(st.1));
+                ui.add_space(12.0);
+                let ram = if logs_ram {
+                    ("防护已开", GREEN)
+                } else {
+                    ("防护未开", AMBER)
+                };
+                ui.label(RichText::new(ram.0).size(12.0).color(ram.1));
+            });
+            ui.add_space(10.0);
+            // RAM tool row
+            ui.horizontal(|ui| {
+                if ram_tool.is_empty() {
+                    ui.label(RichText::new("内存盘工具：未安装").size(13.0).color(RED));
+                    ui.label(
+                        RichText::new("（一键部署会 winget 装 OSFMount）")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("内存盘工具：{ram_tool}"))
+                            .size(13.0)
+                            .color(GREEN),
+                    );
+                    ui.add_space(12.0);
+                    if ram_drive {
+                        ui.label(RichText::new("R: 已挂载").size(12.0).color(GREEN));
+                    } else {
+                        ui.label(
+                            RichText::new("R: 未挂载（部署/登录 Ensure 会建盘）")
+                                .size(12.0)
+                                .color(AMBER),
+                        );
+                    }
+                }
+            });
+            ui.add_space(12.0);
             ui.label(
-                RichText::new(self.cfg.codex_home.display().to_string())
+                RichText::new("只把 logs_*.sqlite 链到真内存盘，减少 SSD 擦写；并包装 codex 启动。")
                     .size(12.0)
                     .color(MUTED),
             );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let st = if running {
-                    ("Codex：运行中", GREEN)
-                } else {
-                    ("Codex：未运行", MUTED)
-                };
-                ui.label(RichText::new(st.0).size(12.0).color(st.1));
-                ui.add_space(10.0);
-                let ram = if logs_ram {
-                    ("防护部署：已开", GREEN)
-                } else {
-                    ("防护部署：未开", AMBER)
-                };
-                ui.label(RichText::new(ram.0).size(12.0).color(ram.1));
-                ui.add_space(10.0);
-                let sh = if is_on {
-                    ("硬屏蔽：开", AMBER)
-                } else {
-                    ("硬屏蔽：关", MUTED)
-                };
-                ui.label(RichText::new(sh.0).size(12.0).color(sh.1));
-            });
-            ui.add_space(10.0);
             ui.label(
-                RichText::new(
-                    "一键会：挂 logs 存储(50MB) · 登录自动 Ensure · PATH 前置 codex.cmd · 改常见快捷方式。",
-                )
-                .size(12.0)
-                .color(MUTED),
+                RichText::new("建盘可能要管理员 / UAC。请先关掉所有 Codex。")
+                    .size(12.0)
+                    .color(MUTED),
             );
-            ui.label(
-                RichText::new(
-                    "之后请用终端里的 codex（或改过的快捷方式）。裸 npm 入口仍可能抢在 Ensure 前开盘。",
-                )
-                .size(12.0)
-                .color(MUTED),
-            );
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let deploy_label = if self.deploy_busy {
                     "部署中…"
+                } else if ram_tool.is_empty() {
+                    "安装工具并部署"
+                } else if !ram_drive || !logs_ram {
+                    "一键部署"
                 } else {
-                    "一键部署防护"
+                    "重新部署"
                 };
                 if btn_pri(ui, deploy_label).clicked() && !self.deploy_busy {
                     self.ask_deploy_protect = true;
                 }
                 ui.add_space(8.0);
-                if btn(ui, "撤销防护").clicked() && !self.deploy_busy {
+                if btn(ui, "撤销").clicked() && !self.deploy_busy {
                     self.ask_undeploy_protect = true;
                 }
             });
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(RichText::new("高级 · 硬屏蔽（与 RAM 模式互斥）").size(13.0).strong());
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let mut ag = auto;
-                if ui
-                    .checkbox(
-                        &mut ag,
-                        "自动守卫（退出后硬屏蔽；RAM 模式开启时 daemon 会跳过 lock）",
-                    )
-                    .changed()
-                {
-                    match rpc(Request::SetCodexAutoGuard { enabled: ag }) {
-                        Ok(r) if r.ok => {
-                            self.cfg.codex_auto_guard = ag;
-                            self.note = if ag {
-                                "自动守卫已开".into()
-                            } else {
-                                "自动守卫已关".into()
-                            };
-                            self.last_poll = Instant::now() - Duration::from_secs(5);
-                        }
-                        Ok(r) => self.note = r.error.unwrap_or_default(),
-                        Err(e) => self.note = e,
-                    }
-                }
-            });
-            if logs_ram {
-                ui.label(
-                    RichText::new("当前 logs 在 RAM/store：勿再点硬屏蔽，以免弄断符号链接。")
-                        .size(12.0)
-                        .color(AMBER),
-                );
-            } else if is_on {
-                ui.label(
-                    RichText::new("已硬屏蔽时直接 codex 会起不来：先「还原」或走包装启动。")
-                        .size(12.0)
-                        .color(AMBER),
-                );
-                for p in &shielded {
-                    let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("?");
-                    ui.label(RichText::new(format!("  占位  {n}")).size(12.0).color(MUTED));
-                }
-            }
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if btn(ui, "扫描").clicked() {
-                    self.codex_files = codex_list_candidates(&self.cfg.codex_home);
-                }
-                ui.add_space(8.0);
-                let can_shield = !self.codex_files.is_empty() && !is_on && !logs_ram;
-                if btn(ui, "硬屏蔽防写").clicked() && can_shield {
-                    self.ask_shield = true;
-                }
-                ui.add_space(8.0);
-                if btn(ui, "还原硬屏蔽").clicked() {
-                    self.ask_restore = true;
-                }
-            });
-            ui.add_space(10.0);
-            if self.codex_files.is_empty() && !is_on {
-                ui.label(RichText::new("未发现可屏蔽的 logs_* 文件").color(MUTED));
-            } else if !self.codex_files.is_empty() {
-                ui.label(RichText::new("将处理：").size(12.0).color(MUTED));
-                for p in &self.codex_files {
-                    ui.label(
-                        RichText::new(
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("?")
-                                .to_string(),
-                        )
-                        .size(13.0),
-                    );
-                }
-            }
             if !self.codex_note.is_empty() {
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.label(RichText::new(&self.codex_note).color(GREEN).size(12.0));
             }
         });
@@ -1445,42 +1891,58 @@ impl App {
     }
 
     fn save_settings(&mut self) {
+        if self.daemon_job_busy {
+            self.settings_note = "daemon 操作进行中…".into();
+            return;
+        }
         self.settings.sample_interval_ms = self.settings.sample_interval_ms.clamp(200, 10_000);
         self.settings.write_sustain_sec = self.settings.write_sustain_sec.max(1);
         self.settings.read_sustain_sec = self.settings.read_sustain_sec.max(1);
         self.settings.cooldown_sec = self.settings.cooldown_sec.max(5);
         self.settings.codex_guard_grace_sec = self.settings.codex_guard_grace_sec.max(2);
 
-        let etw_flip = self.settings.etw_disk != self.cfg.etw_disk;
+        let etw_changed = self.settings.etw_disk != self.cfg.etw_disk;
+        let etw_on_but_dead = self.settings.etw_disk
+            && self
+                .status
+                .as_ref()
+                .map(|s| !s.etw_active)
+                .unwrap_or(true);
+        let want_etw = self.settings.etw_disk;
+
         match rpc(Request::SaveConfig {
             config: self.settings.clone(),
         }) {
             Ok(r) if r.ok => {
                 self.cfg = self.settings.clone();
                 self.settings_dirty = false;
-                self.settings_note = r.message.unwrap_or_else(|| "已保存".into());
-                if etw_flip {
-                    self.settings_note.push_str(" · 可用 tools\\enable-etw-autostart.ps1 配 Highest 自启");
-                }
-                self.note = self.settings_note.clone();
-                self.last_poll = Instant::now() - Duration::from_secs(5);
             }
             Ok(r) => {
                 self.settings_note = r.error.unwrap_or_else(|| "保存失败".into());
+                return;
             }
-            Err(_) => {
-                // write local file so next daemon start picks up
-                match self.settings.save() {
-                    Ok(()) => {
-                        self.cfg = self.settings.clone();
-                        self.settings_dirty = false;
-                        self.settings_note =
-                            "已写本地 config（daemon 离线，启动后 Reload 或重启生效）".into();
-                        self.note = self.settings_note.clone();
-                    }
-                    Err(e) => self.settings_note = format!("保存失败: {e}"),
+            Err(_) => match self.settings.save() {
+                Ok(()) => {
+                    self.cfg = self.settings.clone();
+                    self.settings_dirty = false;
                 }
-            }
+                Err(e) => {
+                    self.settings_note = format!("保存失败: {e}");
+                    return;
+                }
+            },
+        }
+
+        // Checking ETW = fully auto: UAC once + Highest logon task + start (no manual script).
+        // Also re-run if already on but ETW dead / task never registered.
+        if want_etw && (etw_changed || etw_on_but_dead) {
+            self.begin_etw_permanent_autostart(true);
+        } else if !want_etw && etw_changed {
+            self.begin_etw_permanent_autostart(false);
+        } else {
+            self.note = "设置已保存".into();
+            self.settings_note = "已保存".into();
+            self.last_poll = Instant::now() - Duration::from_secs(5);
         }
     }
 
@@ -1490,7 +1952,12 @@ impl App {
                 self.load_settings_from_daemon();
             }
             ui.add_space(8.0);
-            if btn_pri(ui, "保存").clicked() {
+            let save_lab = if self.daemon_job_busy {
+                "处理中…"
+            } else {
+                "保存"
+            };
+            if btn_pri(ui, save_lab).clicked() && !self.daemon_job_busy {
                 self.save_settings();
             }
             ui.add_space(12.0);
@@ -1501,193 +1968,232 @@ impl App {
                 ui.label(RichText::new(&self.settings_note).size(12.0).color(MUTED));
             }
         });
-        ui.add_space(12.0);
-
-        // --- Sampling ---
-        card().show(ui, |ui| {
-            section_title(ui, "采样", "PDH 轮询周期");
-            let mut ms = self.settings.sample_interval_ms as f32;
-            ui.horizontal(|ui| {
-                ui.label("间隔");
-                if ui
-                    .add(egui::Slider::new(&mut ms, 200.0..=2000.0).suffix(" ms").logarithmic(false))
-                    .changed()
-                {
-                    self.settings.sample_interval_ms = ms.round() as u32;
-                    self.settings_dirty = true;
-                }
-            });
-            ui.label(
-                RichText::new("越短越跟手，CPU 略高；PDH 建议 ≥200ms")
-                    .size(12.0)
-                    .color(MUTED),
-            );
-        });
         ui.add_space(10.0);
 
-        // --- Alerts ---
-        card().show(ui, |ui| {
-            section_title(ui, "告警阈值", "超过且持续若干秒触发");
-            let mut wb = (self.settings.write_bytes_threshold as f64) / (1024.0 * 1024.0);
-            ui.horizontal(|ui| {
-                ui.label("写盘");
-                if ui
-                    .add(egui::Slider::new(&mut wb, 1.0..=200.0).suffix(" MB/s"))
-                    .changed()
-                {
-                    self.settings.write_bytes_threshold =
-                        (wb * 1024.0 * 1024.0).round() as u64;
-                    self.settings_dirty = true;
-                }
-            });
-            let mut wi = self.settings.write_iops_threshold as f32;
-            ui.horizontal(|ui| {
-                ui.label("写 IOPS");
-                if ui
-                    .add(egui::Slider::new(&mut wi, 50.0..=5000.0).suffix(" /s"))
-                    .changed()
-                {
-                    self.settings.write_iops_threshold = f64::from(wi);
-                    self.settings_dirty = true;
-                }
-            });
-            let mut ws = self.settings.write_sustain_sec as f32;
-            ui.horizontal(|ui| {
-                ui.label("写持续");
-                if ui
-                    .add(egui::Slider::new(&mut ws, 1.0..=30.0).suffix(" 秒"))
-                    .changed()
-                {
-                    self.settings.write_sustain_sec = ws.round() as u32;
-                    self.settings_dirty = true;
-                }
-            });
-            let mut rb = (self.settings.read_bytes_threshold as f64) / (1024.0 * 1024.0);
-            ui.horizontal(|ui| {
-                ui.label("扫盘");
-                if ui
-                    .add(egui::Slider::new(&mut rb, 5.0..=500.0).suffix(" MB/s"))
-                    .changed()
-                {
-                    self.settings.read_bytes_threshold =
-                        (rb * 1024.0 * 1024.0).round() as u64;
-                    self.settings_dirty = true;
-                }
-            });
-            let mut rs = self.settings.read_sustain_sec as f32;
-            ui.horizontal(|ui| {
-                ui.label("读持续");
-                if ui
-                    .add(egui::Slider::new(&mut rs, 1.0..=30.0).suffix(" 秒"))
-                    .changed()
-                {
-                    self.settings.read_sustain_sec = rs.round() as u32;
-                    self.settings_dirty = true;
-                }
-            });
-            let mut cd = self.settings.cooldown_sec as f32;
-            ui.horizontal(|ui| {
-                ui.label("冷却");
-                if ui
-                    .add(egui::Slider::new(&mut cd, 10.0..=600.0).suffix(" 秒"))
-                    .changed()
-                {
-                    self.settings.cooldown_sec = cd.round() as u32;
-                    self.settings_dirty = true;
-                }
-            });
-        });
-        ui.add_space(10.0);
+        let mut dirty = false;
+        let full = ui.available_width();
+        let gap = 12.0;
+        let half = ((full - gap) * 0.5).max(280.0);
 
-        // --- Features ---
-        card().show(ui, |ui| {
-            section_title(ui, "功能开关", "写入 config.json");
-            let mut dirty = false;
-            dirty |= ui
-                .checkbox(&mut self.settings.persist_stats, "告警统计落盘 (stats.jsonl)")
-                .changed();
-            dirty |= ui
-                .checkbox(&mut self.settings.codex_notify, "Codex logs 文件变化提示")
-                .changed();
-            dirty |= ui
-                .checkbox(
-                    &mut self.settings.codex_auto_guard,
-                    "Codex 自动守卫（退出后硬屏蔽；启动请用 codex-acdf）",
-                )
-                .changed();
-            let mut grace = self.settings.codex_guard_grace_sec as f32;
-            ui.horizontal(|ui| {
-                ui.label("守卫宽限");
-                if ui
-                    .add(egui::Slider::new(&mut grace, 2.0..=60.0).suffix(" 秒"))
-                    .changed()
-                {
-                    self.settings.codex_guard_grace_sec = grace.round() as u32;
-                    dirty = true;
-                }
-            });
-            dirty |= ui
-                .checkbox(
-                    &mut self.settings.codex_logs_ram,
-                    "logs RAM 模式标记（与 deploy-codex-protect 一致）",
-                )
-                .changed();
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(6.0);
-            dirty |= ui
-                .checkbox(
-                    &mut self.settings.etw_disk,
-                    "实验 ETW 磁盘追踪（更准排行 · 通常需管理员 daemon）",
-                )
-                .changed();
-            ui.label(
-                RichText::new(
-                    "ETW 改动保存后需重启 daemon。永久免 UAC 自启：tools\\enable-etw-autostart.ps1",
-                )
-                .size(12.0)
-                .color(MUTED),
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(half, 0.0),
+                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
+                |ui| {
+                    ui.set_min_width(half);
+                    ui.set_max_width(half);
+                    card().show(ui, |ui| {
+                        section_title(ui, "采样与冷却", "");
+                        let mut ms = self.settings.sample_interval_ms as f32;
+                        let mut cd = self.settings.cooldown_sec as f32;
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("采样").size(12.0).color(MUTED));
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut ms, 200.0..=2000.0)
+                                            .suffix(" ms")
+                                            .min_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.sample_interval_ms = ms.round() as u32;
+                                    dirty = true;
+                                }
+                            });
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("冷却").size(12.0).color(MUTED));
+                                if ui
+                                    .add(egui::Slider::new(&mut cd, 10.0..=600.0).suffix(" s"))
+                                    .changed()
+                                {
+                                    self.settings.cooldown_sec = cd.round() as u32;
+                                    dirty = true;
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(8.0);
+                    card().show(ui, |ui| {
+                        section_title(ui, "告警阈值", "超阈并持续");
+                        let mut wb =
+                            (self.settings.write_bytes_threshold as f64) / (1024.0 * 1024.0);
+                        let mut wi = self.settings.write_iops_threshold as f32;
+                        let mut ws = self.settings.write_sustain_sec as f32;
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("写盘").size(12.0).color(MUTED));
+                                if ui
+                                    .add(egui::Slider::new(&mut wb, 1.0..=200.0).suffix(" MB/s"))
+                                    .changed()
+                                {
+                                    self.settings.write_bytes_threshold =
+                                        (wb * 1024.0 * 1024.0).round() as u64;
+                                    dirty = true;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("IOPS").size(12.0).color(MUTED));
+                                if ui
+                                    .add(egui::Slider::new(&mut wi, 50.0..=5000.0).suffix("/s"))
+                                    .changed()
+                                {
+                                    self.settings.write_iops_threshold = f64::from(wi);
+                                    dirty = true;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("持续").size(12.0).color(MUTED));
+                                if ui
+                                    .add(egui::Slider::new(&mut ws, 1.0..=30.0).suffix(" s"))
+                                    .changed()
+                                {
+                                    self.settings.write_sustain_sec = ws.round() as u32;
+                                    dirty = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let mut rb =
+                            (self.settings.read_bytes_threshold as f64) / (1024.0 * 1024.0);
+                        let mut rs = self.settings.read_sustain_sec as f32;
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("扫盘").size(12.0).color(MUTED));
+                                if ui
+                                    .add(egui::Slider::new(&mut rb, 5.0..=500.0).suffix(" MB/s"))
+                                    .changed()
+                                {
+                                    self.settings.read_bytes_threshold =
+                                        (rb * 1024.0 * 1024.0).round() as u64;
+                                    dirty = true;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("持续").size(12.0).color(MUTED));
+                                if ui
+                                    .add(egui::Slider::new(&mut rs, 1.0..=30.0).suffix(" s"))
+                                    .changed()
+                                {
+                                    self.settings.read_sustain_sec = rs.round() as u32;
+                                    dirty = true;
+                                }
+                            });
+                        });
+                    });
+                },
             );
-            if let Some(s) = &self.status {
-                let st = if s.etw_active {
-                    format!("当前 ETW：运行中 · 事件 {}", s.etw_events)
-                } else if s.etw_disk {
-                    format!(
-                        "当前 ETW：配置开未运行{}",
-                        s.etw_error
-                            .as_ref()
-                            .map(|e| format!(" — {e}"))
-                            .unwrap_or_default()
-                    )
-                } else {
-                    "当前 ETW：关".into()
-                };
-                ui.label(RichText::new(st).size(12.0).color(MUTED));
-            }
-            if dirty {
-                self.settings_dirty = true;
-            }
-        });
-        ui.add_space(10.0);
 
-        card().show(ui, |ui| {
-            section_title(ui, "路径", "");
-            ui.label(
-                RichText::new(format!("配置  {}", Config::path().display()))
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            ui.label(
-                RichText::new(format!("数据  {}", self.settings.data_dir.display()))
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            ui.label(
-                RichText::new(format!("Codex {}", self.settings.codex_home.display()))
-                    .size(12.0)
-                    .color(MUTED),
+            ui.add_space(gap);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(half, 0.0),
+                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
+                |ui| {
+                    ui.set_min_width(half);
+                    ui.set_max_width(half);
+                    card().show(ui, |ui| {
+                        section_title(ui, "功能开关", "保存可重启/弹 UAC");
+                        // Row 1: general flags + codex guard grace (not ETW)
+                        let mut grace = self.settings.codex_guard_grace_sec as f32;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            dirty |= ui
+                                .checkbox(&mut self.settings.persist_stats, "告警落盘")
+                                .on_hover_text("stats.jsonl")
+                                .changed();
+                            dirty |= ui
+                                .checkbox(&mut self.settings.codex_notify, "Codex 提示")
+                                .changed();
+                            dirty |= ui
+                                .checkbox(&mut self.settings.codex_logs_ram, "logs 防护")
+                                .on_hover_text("Codex 页一键部署")
+                                .changed();
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("守卫宽限")
+                                    .size(12.0)
+                                    .color(MUTED),
+                            )
+                            .on_hover_text(
+                                "Codex 进程退出后，等多久再硬屏蔽 logs（与 ETW 无关）",
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut grace, 2.0..=60.0)
+                                        .suffix(" s")
+                                        .min_decimals(0),
+                                )
+                                .on_hover_text("自动守卫：Codex 退出后延迟屏蔽")
+                                .changed()
+                            {
+                                self.settings.codex_guard_grace_sec = grace.round() as u32;
+                                dirty = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        // Row 2: ETW only
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .checkbox(
+                                    &mut self.settings.etw_disk,
+                                    "ETW 磁盘（永久管理员自启）",
+                                )
+                                .on_hover_text(
+                                    "勾选并保存：UAC 一次 → 登录任务 Highest，以后开机自动提权跑 ETW",
+                                )
+                                .changed();
+                            if let Some(s) = &self.status {
+                                let (txt, col) = if s.etw_active {
+                                    (format!("运行中 · 事件 {}", s.etw_events), GREEN)
+                                } else if s.etw_disk {
+                                    ("未运行".into(), AMBER)
+                                } else {
+                                    ("关".into(), MUTED)
+                                };
+                                ui.label(RichText::new(txt).size(12.0).color(col));
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "保存时写入计划任务 ACDF-Monitor。取消勾选并保存 → 改回普通用户自启。",
+                            )
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    card().show(ui, |ui| {
+                        section_title(ui, "路径", "");
+                        ui.label(
+                            RichText::new(format!("配置  {}", Config::path().display()))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!("数据  {}", self.settings.data_dir.display()))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!("Codex {}", self.settings.codex_home.display()))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    });
+                },
             );
         });
+
+        if dirty {
+            self.settings_dirty = true;
+        }
     }
 
     fn page_about(&mut self, ui: &mut egui::Ui) {
@@ -1720,96 +2226,89 @@ impl App {
             }
             ui.add_space(8.0);
             ui.label(
-                RichText::new("杀进程需 PID+进程名校验 · Codex 屏蔽需确认 · 设置可在线改阈值")
+                RichText::new("杀进程需 PID+进程名校验 · 设置可在线改阈值")
                     .size(12.0)
                     .color(MUTED),
             );
         });
     }
 
+    fn start_protect_job(&mut self, undo: bool) {
+        if self.deploy_busy {
+            return;
+        }
+        self.deploy_busy = true;
+        self.codex_note = if undo {
+            "正在撤销防护…".into()
+        } else {
+            "正在部署（可能含 winget/建盘，请稍候，可点 UAC）…".into()
+        };
+        let (tx, rx) = mpsc::channel();
+        self.protect_job_rx = Some(rx);
+        thread::spawn(move || {
+            // 10 min: winget install + RAM volume + symlink
+            let r = rpc_timeout(
+                Request::DeployCodexProtect { undo },
+                Duration::from_secs(5),
+                Duration::from_secs(600),
+            );
+            let _ = tx.send((undo, r));
+        });
+    }
+
+    fn poll_protect_job(&mut self) {
+        let Some(rx) = self.protect_job_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((undo, res)) => {
+                self.protect_job_rx = None;
+                self.deploy_busy = false;
+                match res {
+                    Ok(r) if r.ok => {
+                        self.codex_note = r.message.unwrap_or_else(|| {
+                            if undo {
+                                "已撤销".into()
+                            } else {
+                                "防护已部署".into()
+                            }
+                        });
+                        self.cfg.codex_logs_ram = !undo;
+                        let _ = self.cfg.save();
+                    }
+                    Ok(r) => {
+                        self.codex_note = r.error.unwrap_or_else(|| "操作失败".into());
+                    }
+                    Err(e) => {
+                        self.codex_note = format!(
+                            "{e}  （daemon 需在听 17865；部署很慢时请等 UAC，勿连点）"
+                        );
+                    }
+                }
+                self.last_poll = Instant::now() - Duration::from_secs(5);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.protect_job_rx = None;
+                self.deploy_busy = false;
+                self.codex_note = "部署线程异常退出".into();
+            }
+        }
+    }
+
     fn modals(&mut self, ctx: &egui::Context) {
-        if self.ask_shield {
-            egui::Window::new("确认硬屏蔽（防写盘）")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_min_width(400.0);
-                    ui.label("备份 logs_* 后改为目录占位，彻底阻止该日志写盘。");
-                    ui.label(
-                        RichText::new("之后 Codex 通常无法启动，直到你点「还原」。")
-                            .color(AMBER),
-                    );
-                    ui.label(RichText::new("不碰 state_* / 会话数据。").size(12.0).color(MUTED));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if btn(ui, "取消").clicked() {
-                            self.ask_shield = false;
-                        }
-                        if ui
-                            .add_sized(
-                                [120.0, 32.0],
-                                egui::Button::new(
-                                    RichText::new("确认屏蔽").color(Color32::WHITE),
-                                )
-                                .fill(RED),
-                            )
-                            .clicked()
-                        {
-                            let bk = self.cfg.data_dir.join("codex-backup");
-                            self.codex_note = match codex_shield(
-                                &self.cfg.codex_home,
-                                &bk,
-                                &self.codex_files,
-                            ) {
-                                Ok(d) => format!("已屏蔽 {} 项 · Codex 需还原后才能用", d.len()),
-                                Err(e) => format!("{e}"),
-                            };
-                            self.ask_shield = false;
-                            self.codex_files = codex_list_candidates(&self.cfg.codex_home);
-                        }
-                    });
-                });
-        }
-        if self.ask_restore {
-            egui::Window::new("确认还原")
-                .collapsible(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_min_width(360.0);
-                    ui.label("从最新备份还原 logs_*，Codex 可再次启动。");
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if btn(ui, "取消").clicked() {
-                            self.ask_restore = false;
-                        }
-                        if btn_pri(ui, "确认还原").clicked() {
-                            let bk = self.cfg.data_dir.join("codex-backup");
-                            self.codex_note =
-                                match codex_restore_latest(&self.cfg.codex_home, &bk) {
-                                    Ok(m) => format!("{m} · 可启动 Codex"),
-                                    Err(e) => format!("{e}"),
-                                };
-                            self.ask_restore = false;
-                            self.codex_files = codex_list_candidates(&self.cfg.codex_home);
-                        }
-                    });
-                });
-        }
         if self.ask_deploy_protect {
-            egui::Window::new("一键部署 Codex 防护")
+            egui::Window::new("部署 Codex 防护")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_min_width(420.0);
-                    ui.label("将自动：");
-                    ui.label("· 启用 logs 存储（有 OSFMount/ImDisk 则用 RAM，否则 Dir）");
-                    ui.label("· 登录计划任务 Ensure（重启后自动恢复）");
-                    ui.label("· PATH 前置 %LOCALAPPDATA%\\ACDF\\bin\\codex.cmd");
-                    ui.label("· 改写名称含 codex 的常见快捷方式");
+                    ui.label("只链 logs_*.sqlite 到真内存盘。");
+                    ui.label("· 未检测到工具 → winget 安装 OSFMount");
+                    ui.label("· 建 50MB 内存盘（可能要管理员）· 包装 codex");
                     ui.label(
-                        RichText::new("请先关掉所有 Codex 窗口。不碰 state_*。")
+                        RichText::new("请先关掉 Codex。装不上内存盘会失败，不会假装成功。")
                             .color(AMBER)
                             .size(12.0),
                     );
@@ -1820,22 +2319,7 @@ impl App {
                         }
                         if btn_pri(ui, "开始部署").clicked() {
                             self.ask_deploy_protect = false;
-                            match rpc(Request::DeployCodexProtect { undo: false }) {
-                                Ok(r) if r.ok => {
-                                    self.codex_note = r
-                                        .message
-                                        .unwrap_or_else(|| "防护已部署".into());
-                                    self.cfg.codex_logs_ram = true;
-                                    let _ = self.cfg.save();
-                                }
-                                Ok(r) => {
-                                    self.codex_note =
-                                        r.error.unwrap_or_else(|| "部署失败".into());
-                                }
-                                Err(e) => self.codex_note = e,
-                            }
-                            self.last_poll = Instant::now() - Duration::from_secs(5);
-                            self.codex_files = codex_list_candidates(&self.cfg.codex_home);
+                            self.start_protect_job(false);
                         }
                     });
                 });
@@ -1846,7 +2330,7 @@ impl App {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.set_min_width(400.0);
-                    ui.label("将关闭 logs 存储模式、登录 Ensure、PATH shim，并尝试还原快捷方式备份。");
+                    ui.label("关闭 logs 链接、登录任务、PATH 包装，并尝试还原快捷方式。");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if btn(ui, "取消").clicked() {
@@ -1854,20 +2338,7 @@ impl App {
                         }
                         if btn_pri(ui, "确认撤销").clicked() {
                             self.ask_undeploy_protect = false;
-                            match rpc(Request::DeployCodexProtect { undo: true }) {
-                                Ok(r) if r.ok => {
-                                    self.codex_note =
-                                        r.message.unwrap_or_else(|| "已撤销".into());
-                                    self.cfg.codex_logs_ram = false;
-                                    let _ = self.cfg.save();
-                                }
-                                Ok(r) => {
-                                    self.codex_note =
-                                        r.error.unwrap_or_else(|| "撤销失败".into());
-                                }
-                                Err(e) => self.codex_note = e,
-                            }
-                            self.last_poll = Instant::now() - Duration::from_secs(5);
+                            self.start_protect_job(true);
                         }
                     });
                 });

@@ -855,6 +855,7 @@ dependencies = [
  "egui_plot",
  "serde",
  "serde_json",
+ "windows 0.61.3",
 ]
 
 [[package]]

@@ -1,12 +1,10 @@
-# ACDF one-click: logs store + login Ensure + PATH codex shim + shortcut rewrite.
-# Called by GUI / Install.ps1. User should not need a manual doc for daily use.
+# ACDF one-click: REAL RAM disk for logs_* only + login Ensure + PATH codex shim.
+# Default: install OSFMount via winget if missing, create 50MB RAM volume, link logs_*.
+# Dir backend is TEST-ONLY (-AllowDir). Without RAM, deploy FAILS (no fake "success" on SSD).
 #
-#   pwsh -File tools\deploy-codex-protect.ps1              # full enable
+#   pwsh -File tools\deploy-codex-protect.ps1
 #   pwsh -File tools\deploy-codex-protect.ps1 -Status
 #   pwsh -File tools\deploy-codex-protect.ps1 -Undo
-#
-# Still wraps `codex` via PATH-first codex.cmd → codex-acdf.ps1 (Ensure + unlock).
-# Naked npm codex without shim = reboot race / SSD wear possible.
 
 [CmdletBinding()]
 param(
@@ -15,6 +13,8 @@ param(
     [switch]$SkipRam,
     [switch]$SkipPath,
     [switch]$SkipShortcuts,
+    [switch]$SkipWingetInstall,
+    [switch]$AllowDir,
     [int]$SizeMB = 50,
     [int]$CapMB = 40
 )
@@ -176,6 +176,57 @@ function Show-Status {
     foreach ($l in $lnks | Select-Object -First 8) { Write-Host "  $($l.FullName)" }
 }
 
+function Test-OsfMount {
+    @(
+        "${env:ProgramFiles}\OSFMount\OSFMount.com",
+        "${env:ProgramFiles(x86)}\OSFMount\OSFMount.com"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+
+function Test-ImDisk {
+    return [bool](Get-Command imdisk -ErrorAction SilentlyContinue)
+}
+
+function Install-RamDiskTool {
+    if ((Test-OsfMount) -or (Test-ImDisk)) {
+        Log 'RAM disk tool already present'
+        return $true
+    }
+    if ($SkipWingetInstall) {
+        Log 'ERROR: no OSFMount/ImDisk and -SkipWingetInstall'
+        return $false
+    }
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        Log 'ERROR: winget missing — install OSFMount manually: https://www.osforensics.com/osfmount.html'
+        return $false
+    }
+    Log 'Installing PassMark OSFMount via winget (real RAM disk; may need Admin / UAC)...'
+    # accept agreements non-interactively where possible
+    & winget install --id PassMark.OSFMount -e --accept-package-agreements --accept-source-agreements --disable-interactivity 2>&1 |
+        ForEach-Object { Log "winget: $_" }
+    Start-Sleep -Seconds 2
+    if (Test-OsfMount) {
+        Log 'OSFMount installed OK'
+        return $true
+    }
+    # refresh PATH for this process
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
+                [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (Test-OsfMount) {
+        Log 'OSFMount installed OK (after PATH refresh)'
+        return $true
+    }
+    Log 'ERROR: OSFMount still not found after winget. Reboot or install as Admin, then redeploy.'
+    return $false
+}
+
+function Resolve-RamBackend {
+    if (Test-OsfMount) { return 'OSFMount' }
+    if (Test-ImDisk) { return 'ImDisk' }
+    return $null
+}
+
 function Deploy {
     Ensure-Parent $logPath
     Log '=== deploy start ==='
@@ -184,24 +235,33 @@ function Deploy {
 
     $ramOk = $false
     if (-not $SkipRam) {
-        Log 'Enable logs RAM/store + startup Ensure...'
-        $im = Get-Command imdisk -ErrorAction SilentlyContinue
-        $osf = (Test-Path "${env:ProgramFiles}\OSFMount\OSFMount.com") -or
-               (Test-Path "${env:ProgramFiles(x86)}\OSFMount\OSFMount.com")
+        if (-not (Install-RamDiskTool)) {
+            if ($AllowDir) {
+                Log 'WARN: -AllowDir forced — logs still hit SSD (test only)'
+            } else {
+                throw '需要真内存盘。请允许安装 OSFMount，或以管理员重试。Dir 后端已禁用（对 TBW 无意义）。'
+            }
+        }
+        $backend = Resolve-RamBackend
+        if (-not $backend) {
+            if ($AllowDir) { $backend = 'Dir' }
+            else { throw 'No RAM disk backend after install attempt.' }
+        }
+        Log "Enable logs on REAL backend=$backend SizeMB=$SizeMB ..."
         $args = @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ramScript,
-            '-Enable', '-InstallStartup', '-SizeMB', "$SizeMB", '-CapMB', "$CapMB"
+            '-Enable', '-InstallStartup',
+            '-Backend', $backend,
+            '-SizeMB', "$SizeMB", '-CapMB', "$CapMB"
         )
-        if (-not $im -and -not $osf) {
-            Log 'WARN: no ImDisk/OSFMount — Backend=Dir (logic OK, SSD wear remains until RAM disk installed)'
-            $args += @('-Backend', 'Dir')
-        }
         & pwsh @args
         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-            Log "WARN: codex-logs-ram exit $LASTEXITCODE"
-        } else {
-            $ramOk = $true
-            Log 'logs store Enable OK'
+            throw "codex-logs-ram failed exit $LASTEXITCODE — often need Admin to create RAM volume"
+        }
+        $ramOk = ($backend -ne 'Dir')
+        Log "logs Enable OK backend=$backend ramOk=$ramOk"
+        if ($backend -eq 'Dir') {
+            Log 'WARN: Dir backend — SSD still wears'
         }
     }
 
@@ -227,12 +287,12 @@ function Deploy {
     Merge-Config -logsRam $ramOk -shim $shimOk
     Log '=== deploy done ==='
     Write-Host ''
-    Write-Host '部署完成。新开的终端里 `codex` 应命中 ACDF\bin\codex.cmd。' -ForegroundColor Green
-    Write-Host '已有终端请重开，或: $env:Path = "' + $binDir + ';" + $env:Path'
-    if (-not $im -and -not $osf) {
-        Write-Host '建议安装真 RAM 盘以停 SSD 磨损: winget install PassMark.OSFMount' -ForegroundColor Yellow
-        Write-Host '装完后再跑一次本脚本（会自动用 OSFMount）。'
+    if ($ramOk) {
+        Write-Host '真内存盘已挂 logs_*：主 SSD 上这笔擦写应接近 0。' -ForegroundColor Green
+    } else {
+        Write-Host '警告：未使用真 RAM（仅 shim 或 Dir）— 对寿命帮助有限。' -ForegroundColor Yellow
     }
+    Write-Host '新开终端里 codex 应命中 ACDF\bin\codex.cmd'
     Write-Host "日志: $logPath"
 }
 
@@ -244,14 +304,25 @@ function Undo-Deploy {
     }
     Remove-UserPathDir $binDir
     Remove-Item -LiteralPath $shimCmd, $shimPs1 -Force -ErrorAction SilentlyContinue
-    # restore shortcut backups
-    foreach ($bak in (Get-ChildItem -Path $env:USERPROFILE, $env:APPDATA -Filter '*.lnk.acdf-bak' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 50)) {
-        $orig = $bak.FullName -replace '\.acdf-bak$', ''
-        try {
-            Copy-Item -LiteralPath $bak.FullName -Destination $orig -Force
-            Remove-Item $bak.FullName -Force
-            Log "restored $orig"
-        } catch {}
+    # restore shortcut backups (shallow roots only — full USERPROFILE recurse is too slow)
+    $bakRoots = @(
+        [Environment]::GetFolderPath('Desktop'),
+        [Environment]::GetFolderPath('StartMenu'),
+        [Environment]::GetFolderPath('Programs'),
+        (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu'),
+        (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar')
+    ) | Where-Object { $_ -and (Test-Path $_) }
+    foreach ($root in $bakRoots) {
+        Get-ChildItem -LiteralPath $root -Filter '*.lnk.acdf-bak' -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 30 |
+            ForEach-Object {
+                $orig = $_.FullName -replace '\.acdf-bak$', ''
+                try {
+                    Copy-Item -LiteralPath $_.FullName -Destination $orig -Force
+                    Remove-Item $_.FullName -Force
+                    Log "restored $orig"
+                } catch {}
+            }
     }
     Merge-Config -logsRam $false -shim $false
     Log '=== undo done ==='
