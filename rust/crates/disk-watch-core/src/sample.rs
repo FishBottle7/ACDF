@@ -146,16 +146,18 @@ mod windows_impl {
             &mut self,
             top_n: usize,
         ) -> Result<(DiskSnapshot, Vec<ProcessIo>, Vec<ProcessIo>), SamplerError> {
+            // Caller (daemon) owns the sleep interval; only enforce a small minimum
+            // so PDH rate counters stay valid after prime.
             let elapsed = self.last_collect.elapsed();
-            if elapsed < Duration::from_millis(800) {
-                std::thread::sleep(Duration::from_millis(800) - elapsed);
+            if elapsed < Duration::from_millis(200) {
+                std::thread::sleep(Duration::from_millis(200) - elapsed);
             }
             self.collect_raw()?;
             self.last_collect = Instant::now();
 
-            let write_bps = formatted_value(self.disk_write)?;
-            let write_iops = formatted_value(self.disk_w_iops)?;
-            let read_bps = formatted_value(self.disk_read)?;
+            let write_bps = formatted_value_soft(self.disk_write);
+            let write_iops = formatted_value_soft(self.disk_w_iops);
+            let read_bps = formatted_value_soft(self.disk_read);
 
             let writes = formatted_array(self.proc_write)?;
             let reads = formatted_array(self.proc_read)?;
@@ -258,21 +260,19 @@ mod windows_impl {
         Ok(counter)
     }
 
-    fn formatted_value(counter: PDH_HCOUNTER) -> Result<f64, SamplerError> {
+    fn formatted_value_soft(counter: PDH_HCOUNTER) -> f64 {
         unsafe {
             let mut val = PDH_FMT_COUNTERVALUE::default();
             let st = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut val);
-            if st != 0 {
-                return Err(SamplerError::Counter(format!("fmt value {st}")));
+            if st != 0 || val.CStatus != 0 {
+                return 0.0;
             }
-            // CStatus: 0 = valid
-            if val.CStatus != 0 {
-                return Err(SamplerError::Counter(format!(
-                    "CStatus {}",
-                    val.CStatus
-                )));
+            let v = val.Anonymous.doubleValue;
+            if v.is_finite() && v >= 0.0 {
+                v
+            } else {
+                0.0
             }
-            Ok(val.Anonymous.doubleValue)
         }
     }
 

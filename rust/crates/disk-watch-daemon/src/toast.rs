@@ -1,5 +1,5 @@
 //! Native WinRT toast under AUMID "ACDF.App" so Action Center shows **ACDF**, not PowerShell.
-//! No AppLogo. Actions: 加白 (by name) + 杀进程 (by PID only).
+//! No AppLogo. Actions: 加白 (by name) + 杀进程 (pid + expected name).
 
 #![cfg(windows)]
 

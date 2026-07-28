@@ -929,7 +929,11 @@ impl App {
             ui.label(format!("服务地址  {IPC_ADDR}"));
             ui.label(format!("数据目录  {}", self.cfg.data_dir.display()));
             ui.add_space(8.0);
-            ui.label(RichText::new("杀进程仅按 PID · Codex 屏蔽需确认").size(12.0).color(MUTED));
+            ui.label(
+                RichText::new("杀进程需 PID+进程名校验 · Codex 屏蔽需确认")
+                    .size(12.0)
+                    .color(MUTED),
+            );
         });
     }
 

@@ -62,13 +62,15 @@ try {
                 Send-OkToast -Title "杀进程" -Msg "拒绝该 PID"
             } else {
                 $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
-                if (-not $p) {
-                    Send-OkToast -Title "杀进程" -Msg "PID $procId 已不存在（可能已退出或被复用前已结束）"
+                if (-not $expectName) {
+                    Send-OkToast -Title "杀进程" -Msg "已拒绝：必须带进程名 (pid+name)，禁止仅 PID"
+                } elseif (-not $p) {
+                    Send-OkToast -Title "杀进程" -Msg "PID $procId 已不存在"
                 } else {
                     $actual = Normalize-ProcName $p.Name
-                    if ($expectName -and $actual -ne $expectName) {
+                    if ($actual -ne $expectName) {
                         Write-Host "KILL refused: expected=$expectName actual=$actual pid=$procId"
-                        Send-OkToast -Title "杀进程" -Msg "已取消：进程已变成 $actual，与告警时的 $expectName 不符"
+                        Send-OkToast -Title "杀进程" -Msg "已取消：现为 $actual，告警时为 $expectName"
                     } else {
                         try {
                             Stop-Process -Id $procId -Force -ErrorAction Stop
