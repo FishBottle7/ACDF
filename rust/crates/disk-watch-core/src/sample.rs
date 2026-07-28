@@ -1,0 +1,382 @@
+use chrono::{DateTime, Utc};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SamplerError {
+    #[error("platform not supported")]
+    Unsupported,
+    #[error("counter: {0}")]
+    Counter(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskSnapshot {
+    pub ts: DateTime<Utc>,
+    pub write_bps: f64,
+    pub write_iops: f64,
+    pub read_bps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessIo {
+    pub name: String,
+    pub pid: u32,
+    pub write_bps: f64,
+    pub read_bps: f64,
+}
+
+pub struct Sampler {
+    #[cfg(windows)]
+    inner: windows_impl::PdhSampler,
+}
+
+impl Sampler {
+    pub fn new() -> Result<Self, SamplerError> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: windows_impl::PdhSampler::new()?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(SamplerError::Unsupported)
+        }
+    }
+
+    /// One sample tick: collect PDH once, return disk + process rankings.
+    pub fn tick(&mut self, top_n: usize) -> Result<(DiskSnapshot, Vec<ProcessIo>, Vec<ProcessIo>), SamplerError> {
+        #[cfg(windows)]
+        {
+            self.inner.tick(top_n)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = top_n;
+            Err(SamplerError::Unsupported)
+        }
+    }
+
+    pub fn snapshot(&mut self) -> Result<DiskSnapshot, SamplerError> {
+        let (d, _, _) = self.tick(5)?;
+        Ok(d)
+    }
+
+    pub fn top_writers(&mut self, n: usize) -> Result<Vec<ProcessIo>, SamplerError> {
+        let (_, w, _) = self.tick(n)?;
+        Ok(w)
+    }
+
+    pub fn top_readers(&mut self, n: usize) -> Result<Vec<ProcessIo>, SamplerError> {
+        let (_, _, r) = self.tick(n)?;
+        Ok(r)
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ptr;
+    use std::time::{Duration, Instant};
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Performance::{
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter, PDH_FMT_COUNTERVALUE,
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    };
+
+    pub struct PdhSampler {
+        query: PDH_HQUERY,
+        disk_write: PDH_HCOUNTER,
+        disk_w_iops: PDH_HCOUNTER,
+        disk_read: PDH_HCOUNTER,
+        proc_write: PDH_HCOUNTER,
+        proc_read: PDH_HCOUNTER,
+        primed: bool,
+        last_collect: Instant,
+    }
+
+    impl PdhSampler {
+        pub fn new() -> Result<Self, SamplerError> {
+            let mut query = PDH_HQUERY::default();
+            unsafe {
+                let st = PdhOpenQueryW(PCWSTR::null(), 0, &mut query);
+                if st != 0 {
+                    return Err(SamplerError::Counter(format!("PdhOpenQuery {st}")));
+                }
+            }
+            let disk_write = add_counter(query, r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")?;
+            let disk_w_iops = add_counter(query, r"\PhysicalDisk(_Total)\Disk Writes/sec")?;
+            let disk_read = add_counter(query, r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")?;
+            let proc_write = add_counter(query, r"\Process(*)\IO Write Bytes/sec")?;
+            let proc_read = add_counter(query, r"\Process(*)\IO Read Bytes/sec")?;
+
+            let mut s = Self {
+                query,
+                disk_write,
+                disk_w_iops,
+                disk_read,
+                proc_write,
+                proc_read,
+                primed: false,
+                last_collect: Instant::now() - Duration::from_secs(10),
+            };
+            // Prime rate counters
+            s.collect_raw()?;
+            std::thread::sleep(Duration::from_millis(300));
+            s.collect_raw()?;
+            s.primed = true;
+            s.last_collect = Instant::now();
+            Ok(s)
+        }
+
+        fn collect_raw(&mut self) -> Result<(), SamplerError> {
+            unsafe {
+                let st = PdhCollectQueryData(self.query);
+                if st != 0 {
+                    return Err(SamplerError::Counter(format!("PdhCollectQueryData {st}")));
+                }
+            }
+            Ok(())
+        }
+
+        /// Collect at most once per ~800ms so rate counters stay valid without multi-sleep.
+        pub fn tick(
+            &mut self,
+            top_n: usize,
+        ) -> Result<(DiskSnapshot, Vec<ProcessIo>, Vec<ProcessIo>), SamplerError> {
+            let elapsed = self.last_collect.elapsed();
+            if elapsed < Duration::from_millis(800) {
+                std::thread::sleep(Duration::from_millis(800) - elapsed);
+            }
+            self.collect_raw()?;
+            self.last_collect = Instant::now();
+
+            let write_bps = formatted_value(self.disk_write)?;
+            let write_iops = formatted_value(self.disk_w_iops)?;
+            let read_bps = formatted_value(self.disk_read)?;
+
+            let writes = formatted_array(self.proc_write)?;
+            let reads = formatted_array(self.proc_read)?;
+
+            let mut w_map: HashMap<String, f64> = HashMap::new();
+            let mut r_map: HashMap<String, f64> = HashMap::new();
+            for (name, val) in writes {
+                if skip_proc(&name) || val <= 0.0 {
+                    continue;
+                }
+                let base = base_name(&name);
+                *w_map.entry(base).or_insert(0.0) += val;
+            }
+            for (name, val) in reads {
+                if skip_proc(&name) || val <= 0.0 {
+                    continue;
+                }
+                let base = base_name(&name);
+                *r_map.entry(base).or_insert(0.0) += val;
+            }
+
+            // Merge names for dual IO
+            let mut all: HashMap<String, (f64, f64)> = HashMap::new();
+            for (n, w) in &w_map {
+                all.entry(n.clone()).or_default().0 += *w;
+            }
+            for (n, r) in &r_map {
+                all.entry(n.clone()).or_default().1 += *r;
+            }
+
+            let pids = process_name_to_pid();
+
+            let mut writers: Vec<ProcessIo> = all
+                .iter()
+                .map(|(name, (w, r))| ProcessIo {
+                    pid: pids.get(&name.to_lowercase()).copied().unwrap_or(0),
+                    name: name.clone(),
+                    write_bps: *w,
+                    read_bps: *r,
+                })
+                .collect();
+            writers.sort_by(|a, b| {
+                b.write_bps
+                    .partial_cmp(&a.write_bps)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            writers.truncate(top_n);
+
+            let mut readers: Vec<ProcessIo> = all
+                .iter()
+                .map(|(name, (w, r))| ProcessIo {
+                    pid: pids.get(&name.to_lowercase()).copied().unwrap_or(0),
+                    name: name.clone(),
+                    write_bps: *w,
+                    read_bps: *r,
+                })
+                .collect();
+            readers.sort_by(|a, b| {
+                b.read_bps
+                    .partial_cmp(&a.read_bps)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            readers.truncate(top_n);
+
+            Ok((
+                DiskSnapshot {
+                    ts: Utc::now(),
+                    write_bps,
+                    write_iops,
+                    read_bps,
+                },
+                writers,
+                readers,
+            ))
+        }
+    }
+
+    impl Drop for PdhSampler {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PdhRemoveCounter(self.disk_write);
+                let _ = PdhRemoveCounter(self.disk_w_iops);
+                let _ = PdhRemoveCounter(self.disk_read);
+                let _ = PdhRemoveCounter(self.proc_write);
+                let _ = PdhRemoveCounter(self.proc_read);
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
+    }
+
+    fn add_counter(query: PDH_HQUERY, path: &str) -> Result<PDH_HCOUNTER, SamplerError> {
+        let mut counter = PDH_HCOUNTER::default();
+        let path_h = HSTRING::from(path);
+        unsafe {
+            let st = PdhAddEnglishCounterW(query, &path_h, 0, &mut counter);
+            if st != 0 {
+                return Err(SamplerError::Counter(format!("add {path}: {st}")));
+            }
+        }
+        Ok(counter)
+    }
+
+    fn formatted_value(counter: PDH_HCOUNTER) -> Result<f64, SamplerError> {
+        unsafe {
+            let mut val = PDH_FMT_COUNTERVALUE::default();
+            let st = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut val);
+            if st != 0 {
+                return Err(SamplerError::Counter(format!("fmt value {st}")));
+            }
+            // CStatus: 0 = valid
+            if val.CStatus != 0 {
+                return Err(SamplerError::Counter(format!(
+                    "CStatus {}",
+                    val.CStatus
+                )));
+            }
+            Ok(val.Anonymous.doubleValue)
+        }
+    }
+
+    fn formatted_array(counter: PDH_HCOUNTER) -> Result<Vec<(String, f64)>, SamplerError> {
+        unsafe {
+            let mut buf_size: u32 = 0;
+            let mut item_count: u32 = 0;
+            let st = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                None,
+            );
+            if st != PDH_MORE_DATA && st != 0 {
+                return Err(SamplerError::Counter(format!("array size {st}")));
+            }
+            if buf_size == 0 {
+                return Ok(vec![]);
+            }
+            // Align buffer for PDH_FMT_COUNTERVALUE_ITEM_W
+            let align = std::mem::align_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            let layout = std::alloc::Layout::from_size_align(buf_size as usize, align)
+                .map_err(|e| SamplerError::Counter(format!("layout {e}")))?;
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if ptr.is_null() {
+                return Err(SamplerError::Counter("oom".into()));
+            }
+            let st2 = PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut item_count,
+                Some(ptr),
+            );
+            let mut out = Vec::new();
+            if st2 == 0 {
+                for i in 0..item_count as usize {
+                    let item = &*ptr.add(i);
+                    if item.FmtValue.CStatus != 0 {
+                        continue;
+                    }
+                    let name = item.szName.to_string().unwrap_or_default();
+                    let val = item.FmtValue.Anonymous.doubleValue;
+                    out.push((name, val));
+                }
+            }
+            std::alloc::dealloc(ptr as *mut u8, layout);
+            if st2 != 0 {
+                return Err(SamplerError::Counter(format!("array data {st2}")));
+            }
+            let _ = ptr::null::<u8>(); // keep ptr used pattern simple
+            Ok(out)
+        }
+    }
+
+    fn skip_proc(name: &str) -> bool {
+        name.eq_ignore_ascii_case("_Total") || name.eq_ignore_ascii_case("Idle")
+    }
+
+    fn base_name(name: &str) -> String {
+        name.split('#').next().unwrap_or(name).to_string()
+    }
+
+    fn process_name_to_pid() -> HashMap<String, u32> {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut map = HashMap::new();
+        unsafe {
+            let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                Ok(h) => h,
+                Err(_) => return map,
+            };
+            let mut pe = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut pe).is_ok() {
+                loop {
+                    let raw = pe.szExeFile;
+                    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                    let name = String::from_utf16_lossy(&raw[..len]);
+                    let base = name
+                        .trim_end_matches(".exe")
+                        .trim_end_matches(".EXE")
+                        .to_lowercase();
+                    // Prefer highest PID as "newest" instance when merging — still imperfect
+                    map.entry(base)
+                        .and_modify(|p| {
+                            if pe.th32ProcessID > *p {
+                                *p = pe.th32ProcessID;
+                            }
+                        })
+                        .or_insert(pe.th32ProcessID);
+                    if Process32NextW(snap, &mut pe).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        map
+    }
+}

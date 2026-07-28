@@ -1,0 +1,18 @@
+[package]
+name = "disk-watch-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "disk-watch-gui"
+path = "src/main.rs"
+
+[dependencies]
+disk-watch-core = { path = "../disk-watch-core" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow"] }
+egui = "0.31"
+egui_plot = "0.31"

@@ -1,0 +1,23 @@
+# Rust
+rust/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local data / logs
+*.log
+handler-trace.log
+
+# Large backups should not be committed
+**/codex-backup*/
+assets/*.lnk
+
+# Optional local
+.env
+*.pdb

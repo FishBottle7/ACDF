@@ -1,0 +1,435 @@
+//! ACDF daemon (Anti Codex Disk Fxxk) — sampler + loopback IPC.
+//! Security: no process kill; no auto codex shield.
+
+use anyhow::{Context, Result};
+use disk_watch_core::{
+    AlertKind, AlertState, Config, Request, Response, Sampler, StatusSnapshot, TopProc, Whitelist,
+    IPC_ADDR, MUTEX_NAME,
+};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+#[cfg(windows)]
+mod toast;
+
+struct Shared {
+    cfg: Config,
+    wl: Whitelist,
+    status: StatusSnapshot,
+    started: Instant,
+}
+
+fn append_log(path: &std::path::Path, level: &str, msg: &str) {
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(path));
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(f, "[{ts}][{level}] {msg}");
+    }
+}
+
+fn append_stat(path: &std::path::Path, line: &str) {
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(path));
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn scan_codex_logs(codex_home: &std::path::Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(rd) = std::fs::read_dir(codex_home) else {
+        return found;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if !is_file {
+            continue;
+        }
+        // notify only about tracing logs — never state/history
+        if name.starts_with("logs_")
+            && (name.ends_with(".sqlite")
+                || name.ends_with(".sqlite-wal")
+                || name.ends_with(".sqlite-shm"))
+        {
+            found.push(name);
+        }
+    }
+    found
+}
+
+fn try_toast(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)]) {
+    #[cfg(windows)]
+    toast::show(title, body, whitelist, kill);
+    #[cfg(not(windows))]
+    {
+        let _ = (title, body, whitelist, kill);
+    }
+}
+
+#[cfg(windows)]
+fn acquire_mutex() -> Result<windows::Win32::Foundation::HANDLE> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let name = windows::core::HSTRING::from(MUTEX_NAME);
+    unsafe {
+        let h = CreateMutexW(None, true, PCWSTR(name.as_ptr())).context("CreateMutexW")?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            anyhow::bail!("another ACDF monitor is already running ({MUTEX_NAME})");
+        }
+        Ok(h)
+    }
+}
+
+fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
+    let mut g = match shared.lock() {
+        Ok(g) => g,
+        Err(e) => return Response::err(format!("lock: {e}")),
+    };
+    match req {
+        Request::Ping => Response::ok_pong(env!("CARGO_PKG_VERSION")),
+        Request::Status => {
+            g.status.running = true;
+            g.status.uptime_sec = g.started.elapsed().as_secs();
+            g.status.persist_stats = g.cfg.persist_stats;
+            g.status.codex_notify = g.cfg.codex_notify;
+            g.status.whitelist = g.wl.list();
+            Response::ok_status(g.status.clone())
+        }
+        Request::ReloadWhitelist => {
+            let path = g.cfg.whitelist_path();
+            g.wl.reload(&path);
+            Response::ok_msg(format!("reloaded {} entries", g.wl.list().len()))
+        }
+        Request::WhitelistList => Response::ok_whitelist(g.wl.list()),
+        Request::WhitelistAdd { name } => {
+            let path = g.cfg.whitelist_path();
+            match g.wl.add(&name, &path) {
+                Ok(()) => Response::ok_msg(format!("added {name}")),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::WhitelistRemove { name } => {
+            let path = g.cfg.whitelist_path();
+            match g.wl.remove(&name, &path) {
+                Ok(()) => Response::ok_msg(format!("removed {name}")),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::ReloadConfig => match Config::load() {
+            Ok(c) => {
+                g.cfg = c;
+                Response::ok_msg("config reloaded")
+            }
+            Err(e) => Response::err(e.to_string()),
+        },
+    }
+}
+
+fn client_session(shared: Arc<Mutex<Shared>>, stream: TcpStream) {
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let resp = match serde_json::from_str::<Request>(line.trim()) {
+        Ok(req) => handle_request(&shared, req),
+        Err(e) => Response::err(format!("bad json: {e}")),
+    };
+    if let Ok(s) = serde_json::to_string(&resp) {
+        let mut stream = stream;
+        let _ = writeln!(stream, "{s}");
+    }
+}
+
+fn spawn_ipc(shared: Arc<Mutex<Shared>>) -> Result<()> {
+    let listener = TcpListener::bind(IPC_ADDR).with_context(|| format!("bind {IPC_ADDR}"))?;
+    info!(%IPC_ADDR, "IPC listening (loopback only)");
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || client_session(shared, stream));
+        }
+    });
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    // One-shot toast test: disk-watch-daemon --test-toast
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--test-toast") {
+        #[cfg(windows)]
+        {
+            toast::show(
+                "高频写盘",
+                "8.5MB/s 持续 5s\npwsh=7.9 | edge=0.3",
+                &["pwsh".into()],
+                &[("pwsh".into(), 99999)], // fake pid for UI test only
+            );
+            info!("test toast sent (sender should be ACDF, not PowerShell)");
+            // give WinRT a moment
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        return Ok(());
+    }
+
+    #[cfg(windows)]
+    let _mutex = acquire_mutex()?;
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("Windows only");
+    }
+
+    let cfg = Config::load().unwrap_or_default();
+    cfg.ensure_dirs()?;
+    let log_path = cfg.log_path();
+    let stats_path = cfg.stats_path();
+
+    append_log(
+        &log_path,
+        "main",
+        &format!(
+            "ACDF daemon started persist={} codex_notify={} ipc={}",
+            cfg.persist_stats, cfg.codex_notify, IPC_ADDR
+        ),
+    );
+
+    let shared = Arc::new(Mutex::new(Shared {
+        wl: Whitelist::load(&cfg.whitelist_path()),
+        status: StatusSnapshot {
+            running: true,
+            persist_stats: cfg.persist_stats,
+            codex_notify: cfg.codex_notify,
+            ..Default::default()
+        },
+        cfg,
+        started: Instant::now(),
+    }));
+
+    spawn_ipc(Arc::clone(&shared))?;
+
+    let mut sampler = Sampler::new().context("sampler")?;
+    let mut alerts = AlertState::new();
+    let mut last_wl = Instant::now();
+    let mut last_codex = Instant::now();
+    let mut last_codex_names: Vec<String> = Vec::new();
+
+    info!("sampling loop");
+    loop {
+        let sample_interval = {
+            let g = match shared.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            Duration::from_secs(g.cfg.sample_interval_sec.max(1) as u64)
+        };
+
+        {
+            let mut g = match shared.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let period = g.cfg.whitelist_reload_sec.max(5) as u64;
+            if last_wl.elapsed() >= Duration::from_secs(period) {
+                let path = g.cfg.whitelist_path();
+                g.wl.reload(&path);
+                last_wl = Instant::now();
+            }
+        }
+
+        let (cfg_snap, wl_snap) = {
+            let g = match shared.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            (g.cfg.clone(), g.wl.clone())
+        };
+
+        // Single PDH collect per loop (no triple tick)
+        match sampler.tick(5) {
+            Ok((snap, tops_w, tops_r)) => {
+                {
+                    let mut g = match shared.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    g.status.write_bps = snap.write_bps;
+                    g.status.read_bps = snap.read_bps;
+                    g.status.write_iops = snap.write_iops;
+                    g.status.top_writers = tops_w
+                        .iter()
+                        .map(|p| TopProc {
+                            name: p.name.clone(),
+                            pid: p.pid,
+                            write_mb_s: p.write_bps / (1024.0 * 1024.0),
+                            read_mb_s: p.read_bps / (1024.0 * 1024.0),
+                        })
+                        .collect();
+                    g.status.top_readers = tops_r
+                        .iter()
+                        .map(|p| TopProc {
+                            name: p.name.clone(),
+                            pid: p.pid,
+                            write_mb_s: p.write_bps / (1024.0 * 1024.0),
+                            read_mb_s: p.read_bps / (1024.0 * 1024.0),
+                        })
+                        .collect();
+                }
+
+                let outcomes = alerts.on_tick(&cfg_snap, &snap, &tops_w, &tops_r, &wl_snap);
+                for o in outcomes {
+                    let kind = match o.kind {
+                        AlertKind::Write => "WRITE",
+                        AlertKind::Read => "READ",
+                    };
+                    let top_s: String = o
+                        .tops
+                        .iter()
+                        .take(3)
+                        .map(|p| {
+                            let mb = if o.kind == AlertKind::Write {
+                                p.write_bps
+                            } else {
+                                p.read_bps
+                            } / (1024.0 * 1024.0);
+                            if p.pid > 0 {
+                                format!("{}({})={:.1}MB/s", p.name, p.pid, mb)
+                            } else {
+                                format!("{}={:.1}MB/s", p.name, mb)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+
+                    if o.suppressed {
+                        append_log(
+                            &log_path,
+                            "SUPPRESS",
+                            &format!(
+                                "{kind} w={:.1}MB/s r={:.1}MB/s top={top_s}",
+                                o.avg_write_bps / (1024.0 * 1024.0),
+                                o.avg_read_bps / (1024.0 * 1024.0)
+                            ),
+                        );
+                    } else {
+                        let msg = format!(
+                            "{kind} w={:.1}MB/s r={:.1}MB/s iops={:.0} dur={}s top={top_s}",
+                            o.avg_write_bps / (1024.0 * 1024.0),
+                            o.avg_read_bps / (1024.0 * 1024.0),
+                            o.avg_write_iops,
+                            o.duration_sec
+                        );
+                        append_log(&log_path, "ALERT", &msg);
+                        {
+                            let mut g = shared.lock().unwrap();
+                            g.status.last_alert = Some(msg.clone());
+                            match o.kind {
+                                AlertKind::Write => g.status.alert_write_today += 1,
+                                AlertKind::Read => g.status.alert_read_today += 1,
+                            }
+                        }
+                        let title = match o.kind {
+                            AlertKind::Write => "高频写盘",
+                            AlertKind::Read => "扫盘",
+                        };
+                        let body = format!(
+                            "{:.1}MB/s 持续{}s\n{top_s}",
+                            if o.kind == AlertKind::Write {
+                                o.avg_write_bps
+                            } else {
+                                o.avg_read_bps
+                            } / (1024.0 * 1024.0),
+                            o.duration_sec
+                        );
+                        // 加白 + 杀进程(PID+进程名, handler 会二次校验)
+                        let self_pid = std::process::id();
+                        let offenders: Vec<_> = o
+                            .tops
+                            .iter()
+                            .filter(|p| !wl_snap.contains(&p.name))
+                            .collect();
+                        let wl_btns: Vec<String> = offenders
+                            .iter()
+                            .take(1)
+                            .map(|p| p.name.clone())
+                            .collect();
+                        let kill_btns: Vec<(String, u32)> = offenders
+                            .iter()
+                            .filter(|p| p.pid > 0 && p.pid != self_pid)
+                            .take(1)
+                            .map(|p| (p.name.clone(), p.pid))
+                            .collect();
+                        try_toast(title, &body, &wl_btns, &kill_btns);
+                        info!(%kind, %top_s, "alert");
+                    }
+
+                    if cfg_snap.persist_stats {
+                        let rec = serde_json::json!({
+                            "ts": chrono::Utc::now().to_rfc3339(),
+                            "kind": kind,
+                            "wbps": o.avg_write_bps,
+                            "rbps": o.avg_read_bps,
+                            "wiops": o.avg_write_iops,
+                            "suppressed": o.suppressed,
+                            "top": o.tops.iter().map(|p| serde_json::json!({
+                                "n": p.name, "p": p.pid,
+                                "w": p.write_bps/(1024.0*1024.0),
+                                "r": p.read_bps/(1024.0*1024.0),
+                            })).collect::<Vec<_>>(),
+                        });
+                        append_stat(&stats_path, &rec.to_string());
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("sample: {e}");
+                append_log(&log_path, "ERR", &format!("sample: {e}"));
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        }
+
+        {
+            let g = shared.lock().unwrap();
+            let notify = g.cfg.codex_notify;
+            let period = g.cfg.codex_scan_period_sec as u64;
+            let home = g.cfg.codex_home.clone();
+            drop(g);
+            if notify && last_codex.elapsed() >= Duration::from_secs(period.max(30)) {
+                last_codex = Instant::now();
+                let found = scan_codex_logs(&home);
+                if !found.is_empty() && found != last_codex_names {
+                    last_codex_names = found.clone();
+                    let msg = format!(
+                        "检测到: {} — 请在 GUI 确认后屏蔽",
+                        found.join(", ")
+                    );
+                    append_log(&log_path, "codex", &msg);
+                    try_toast("codex 写盘文件", &msg, &[], &[]);
+                }
+                if found.is_empty() {
+                    last_codex_names.clear();
+                }
+            }
+        }
+
+        thread::sleep(sample_interval);
+    }
+}
