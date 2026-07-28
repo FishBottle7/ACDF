@@ -68,13 +68,13 @@ function Unregister-Protocol {
     Write-Step "已移除 diskwatch:// 协议注册"
 }
 
-# 2) 计划任务: 开机自动启动 DiskWatch-Run.ps1
+# 2) 计划任务: 开机自动启动 ACDF-Run.ps1
 function Ensure-DiskWatchShortcut {
     # 带 AUMID 的 .lnk: 从它启动, Toast 左上角才显示 DiskWatch (无需重启系统)
     $assets = Join-Path $root 'assets'
     if (-not (Test-Path -LiteralPath $assets)) { New-Item -ItemType Directory -Path $assets -Force | Out-Null }
     $lnk = Join-Path $assets 'ACDF.lnk'
-    $run = Join-Path $root 'DiskWatch-Run.ps1'
+    $run = Join-Path $root 'ACDF-Run.ps1'
     $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
     if (-not $pwsh) { $pwsh = 'pwsh.exe' }
     $ico = Join-Path $assets 'icon.ico'
@@ -122,16 +122,16 @@ public static class DWLnk{
 }
 
 function Get-AcdfDaemonPath {
-    $release = Join-Path $root 'rust\target\release\disk-watch-daemon.exe'
-    $debug = Join-Path $root 'rust\target\debug\disk-watch-daemon.exe'
+    $release = Join-Path $root 'rust\target\release\acdf-daemon.exe'
+    $debug = Join-Path $root 'rust\target\debug\acdf-daemon.exe'
     if (Test-Path -LiteralPath $release) { return $release }
     if (Test-Path -LiteralPath $debug) { return $debug }
     return $null
 }
 
 function Get-AcdfGuiPath {
-    $release = Join-Path $root 'rust\target\release\disk-watch-gui.exe'
-    $debug = Join-Path $root 'rust\target\debug\disk-watch-gui.exe'
+    $release = Join-Path $root 'rust\target\release\acdf-gui.exe'
+    $debug = Join-Path $root 'rust\target\debug\acdf-gui.exe'
     if (Test-Path -LiteralPath $release) { return $release }
     if (Test-Path -LiteralPath $debug) { return $debug }
     return $null
@@ -143,9 +143,9 @@ function Register-ScheduledTaskDiskWatch {
 
     $daemon = Get-AcdfDaemonPath
     if (-not $daemon) {
-        Write-Warning "未找到 disk-watch-daemon.exe，请先: cd rust; cargo build -p disk-watch-daemon --release"
-        Write-Warning "回退: 使用 DiskWatch-Run.ps1"
-        $run = Join-Path $root 'DiskWatch-Run.ps1'
+        Write-Warning "未找到 acdf-daemon.exe，请先: cd rust; cargo build -p disk-watch-daemon --release"
+        Write-Warning "回退: 使用 ACDF-Run.ps1"
+        $run = Join-Path $root 'ACDF-Run.ps1'
         $action = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$run`""
     } else {
         # 直接启动 Rust daemon (进程内 AUMID → Toast 发送者为 ACDF)
@@ -169,7 +169,7 @@ function Register-ScheduledTaskDiskWatch {
         Write-Ok "已注册计划任务: $taskName (开机自启)"
         Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         # Also start daemon now if not running
-        if ($daemon -and -not (Get-Process -Name disk-watch-daemon -ErrorAction SilentlyContinue)) {
+        if ($daemon -and -not (Get-Process -Name acdf-daemon -ErrorAction SilentlyContinue)) {
             Start-Process -FilePath $daemon -WorkingDirectory (Split-Path $daemon -Parent) -WindowStyle Hidden
             Write-Step "已启动 daemon"
         }
@@ -207,9 +207,9 @@ function Install-Shortcuts {
 
     $guiExe = Get-AcdfGuiPath
     $daemon = Get-AcdfDaemonPath
-    $cli = Join-Path $root 'rust\target\release\disk-watch.exe'
-    if (-not (Test-Path $cli)) { $cli = Join-Path $root 'rust\target\debug\disk-watch.exe' }
-    $runScript = Join-Path $root 'DiskWatch-Run.ps1'
+    $cli = Join-Path $root 'rust\target\release\acdf.exe'
+    if (-not (Test-Path $cli)) { $cli = Join-Path $root 'rust\target\debug\acdf.exe' }
+    $runScript = Join-Path $root 'ACDF-Run.ps1'
     $queryScript = Join-Path $root 'query.ps1'
     $legacyGui = Join-Path $root 'lib\DiskWatch-GUI.ps1'
 

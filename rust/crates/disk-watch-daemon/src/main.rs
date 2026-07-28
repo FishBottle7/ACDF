@@ -22,7 +22,12 @@ struct Shared {
     wl: Whitelist,
     status: StatusSnapshot,
     started: Instant,
+    /// Calendar day (local) for alert_*_today roll
+    alert_day: chrono::NaiveDate,
 }
+
+const IPC_MAX_LINE: usize = 64 * 1024;
+const IPC_MAX_INFLIGHT: usize = 32;
 
 fn append_log(path: &std::path::Path, level: &str, msg: &str) {
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(path));
@@ -133,13 +138,32 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
     }
 }
 
-fn client_session(shared: Arc<Mutex<Shared>>, stream: TcpStream) {
+fn client_session(
+    shared: Arc<Mutex<Shared>>,
+    stream: TcpStream,
+    gate: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::Ordering;
+    gate.fetch_add(1, Ordering::SeqCst);
+    let _guard = scopeguard_lite(|| {
+        gate.fetch_sub(1, Ordering::SeqCst);
+    });
+
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(reader_stream);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    if line.len() > IPC_MAX_LINE {
+        let mut stream = stream;
+        let _ = writeln!(
+            stream,
+            "{}",
+            serde_json::to_string(&Response::err("line too long")).unwrap_or_default()
+        );
         return;
     }
     let resp = match serde_json::from_str::<Request>(line.trim()) {
@@ -152,13 +176,32 @@ fn client_session(shared: Arc<Mutex<Shared>>, stream: TcpStream) {
     }
 }
 
+fn scopeguard_lite<F: FnOnce()>(f: F) -> ScopeGuard<F> {
+    ScopeGuard(Some(f))
+}
+struct ScopeGuard<F: FnOnce()>(Option<F>);
+impl<F: FnOnce()> Drop for ScopeGuard<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
 fn spawn_ipc(shared: Arc<Mutex<Shared>>) -> Result<()> {
     let listener = TcpListener::bind(IPC_ADDR).with_context(|| format!("bind {IPC_ADDR}"))?;
     info!(%IPC_ADDR, "IPC listening (loopback only)");
+    let gate = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            let inflight = gate.load(std::sync::atomic::Ordering::SeqCst);
+            if inflight >= IPC_MAX_INFLIGHT {
+                // refuse quietly
+                continue;
+            }
             let shared = Arc::clone(&shared);
-            thread::spawn(move || client_session(shared, stream));
+            let gate = Arc::clone(&gate);
+            thread::spawn(move || client_session(shared, stream, gate));
         }
     });
     Ok(())
@@ -221,6 +264,7 @@ fn main() -> Result<()> {
         },
         cfg,
         started: Instant::now(),
+        alert_day: chrono::Local::now().date_naive(),
     }));
 
     spawn_ipc(Arc::clone(&shared))?;
@@ -291,6 +335,20 @@ fn main() -> Result<()> {
                             read_mb_s: p.read_bps / (1024.0 * 1024.0),
                         })
                         .collect();
+                }
+
+                // Roll "today" counters at local midnight
+                {
+                    let mut g = match shared.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    let today = chrono::Local::now().date_naive();
+                    if today != g.alert_day {
+                        g.alert_day = today;
+                        g.status.alert_write_today = 0;
+                        g.status.alert_read_today = 0;
+                    }
                 }
 
                 let outcomes = alerts.on_tick(&cfg_snap, &snap, &tops_w, &tops_r, &wl_snap);

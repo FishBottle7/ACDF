@@ -1,43 +1,38 @@
 # ACDF — Anti Codex Disk Fxxk
 
-Rust monitor + native GUI. **No process kill. No silent codex shield.**
+Rust 监控服务 + 原生 GUI。**无静默 codex 屏蔽。杀进程需 PID+进程名校验。**
 
-| Crate | Role |
-|-------|------|
-| `disk-watch-core` | Config, PDH sample, alerts, whitelist, codex (confirm API) |
-| `disk-watch-daemon` | Single-instance loop + log/stats + IPC |
-| `disk-watch-cli` | `status` / `whitelist` |
-| `disk-watch-gui` | **Main UI** (egui) |
+| Crate（内部包名） | 可执行文件 |
+|-------------------|------------|
+| `disk-watch-core` | 库 |
+| `disk-watch-daemon` | **`acdf-daemon.exe`** |
+| `disk-watch-gui` | **`acdf-gui.exe`** |
+| `disk-watch-cli` | **`acdf.exe`** |
 
-Data dir: `%LOCALAPPDATA%\ACDF`  
-Mutex: `Global\ACDF.Monitor`  
-IPC: `127.0.0.1:17865`
+数据目录：`%LOCALAPPDATA%\ACDF`  
+互斥锁：`Global\ACDF.Monitor`  
+IPC：`127.0.0.1:17865`
 
-## Build
+## 构建
 
 ```powershell
 cd rust
-cargo build --release -p disk-watch-daemon -p disk-watch-cli -p disk-watch-gui
+cargo build --release -p disk-watch-daemon -p disk-watch-gui -p disk-watch-cli
 ```
 
-## Run
+## 运行
 
 ```powershell
-.\target\release\disk-watch-daemon.exe
-.\target\release\disk-watch.exe status
-.\target\release\disk-watch-gui.exe
+.\target\release\acdf-daemon.exe
+.\target\release\acdf-gui.exe
+.\target\release\acdf.exe status
 ```
 
-Or: `pwsh -File ..\DiskWatch-Run.ps1` (starts daemon).
+或：`pwsh -File ..\ACDF-Run.ps1`
 
-## Config
+## 配置
 
 `%LOCALAPPDATA%\ACDF\config.json`
 
-- `persist_stats` / `PersistStats`
-- `codex_notify` / `CodexShield` → **notify only** in daemon; shield only in GUI with confirm
-
-## Security
-
-- No kill API / no kill URL protocol execution
-- Codex file shield only after GUI confirm
+- `persist_stats` — 是否落盘统计  
+- `codex_notify` — 仅提示 logs 文件，**从不自动 shield**  

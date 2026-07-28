@@ -188,12 +188,12 @@ mod windows_impl {
                 all.entry(n.clone()).or_default().1 += *r;
             }
 
-            let pids = process_name_to_pid();
+            let pids_by_name = process_pids_by_name();
 
             let mut writers: Vec<ProcessIo> = all
                 .iter()
                 .map(|(name, (w, r))| ProcessIo {
-                    pid: pids.get(&name.to_lowercase()).copied().unwrap_or(0),
+                    pid: best_pid_for(&pids_by_name, name, true),
                     name: name.clone(),
                     write_bps: *w,
                     read_bps: *r,
@@ -209,7 +209,7 @@ mod windows_impl {
             let mut readers: Vec<ProcessIo> = all
                 .iter()
                 .map(|(name, (w, r))| ProcessIo {
-                    pid: pids.get(&name.to_lowercase()).copied().unwrap_or(0),
+                    pid: best_pid_for(&pids_by_name, name, false),
                     name: name.clone(),
                     write_bps: *w,
                     read_bps: *r,
@@ -337,13 +337,14 @@ mod windows_impl {
         name.split('#').next().unwrap_or(name).to_string()
     }
 
-    fn process_name_to_pid() -> HashMap<String, u32> {
+    /// All PIDs per process base name (lowercase, no .exe).
+    fn process_pids_by_name() -> HashMap<String, Vec<u32>> {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
             TH32CS_SNAPPROCESS,
         };
-        let mut map = HashMap::new();
+        let mut map: HashMap<String, Vec<u32>> = HashMap::new();
         unsafe {
             let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
                 Ok(h) => h,
@@ -362,14 +363,7 @@ mod windows_impl {
                         .trim_end_matches(".exe")
                         .trim_end_matches(".EXE")
                         .to_lowercase();
-                    // Prefer highest PID as "newest" instance when merging — still imperfect
-                    map.entry(base)
-                        .and_modify(|p| {
-                            if pe.th32ProcessID > *p {
-                                *p = pe.th32ProcessID;
-                            }
-                        })
-                        .or_insert(pe.th32ProcessID);
+                    map.entry(base).or_default().push(pe.th32ProcessID);
                     if Process32NextW(snap, &mut pe).is_err() {
                         break;
                     }
@@ -378,5 +372,50 @@ mod windows_impl {
             let _ = CloseHandle(snap);
         }
         map
+    }
+
+    /// Pick PID with highest cumulative IO (write or read) among instances of `name`.
+    fn best_pid_for(map: &HashMap<String, Vec<u32>>, name: &str, prefer_write: bool) -> u32 {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let key = name.to_lowercase();
+        let Some(pids) = map.get(&key) else {
+            return 0;
+        };
+        if pids.len() == 1 {
+            return pids[0];
+        }
+        let mut best_pid = 0u32;
+        let mut best_io = 0u64;
+        for &pid in pids {
+            unsafe {
+                let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                    continue;
+                };
+                let mut io = IO_COUNTERS::default();
+                let ok = GetProcessIoCounters(h, &mut io).is_ok();
+                let _ = CloseHandle(h);
+                if !ok {
+                    continue;
+                }
+                let v = if prefer_write {
+                    io.WriteTransferCount
+                } else {
+                    io.ReadTransferCount
+                };
+                if v >= best_io {
+                    best_io = v;
+                    best_pid = pid;
+                }
+            }
+        }
+        if best_pid == 0 {
+            *pids.iter().max().unwrap_or(&0)
+        } else {
+            best_pid
+        }
     }
 }

@@ -58,12 +58,15 @@ fn find_daemon() -> Option<PathBuf> {
     let mut v = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
-            v.push(d.join("disk-watch-daemon.exe"));
+            v.push(d.join("acdf-daemon.exe"));
+            v.push(d.join("disk-watch-daemon.exe")); // legacy build name
         }
     }
     let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    v.push(m.join("../../target/release/disk-watch-daemon.exe"));
-    v.push(m.join("../../target/debug/disk-watch-daemon.exe"));
+    for name in ["acdf-daemon.exe", "disk-watch-daemon.exe"] {
+        v.push(m.join("../../target/release").join(name));
+        v.push(m.join("../../target/debug").join(name));
+    }
     v.into_iter().find(|p| p.is_file())
 }
 
@@ -299,7 +302,7 @@ impl App {
             return;
         }
         let Some(exe) = find_daemon() else {
-            self.note = "未找到 disk-watch-daemon.exe".into();
+            self.note = "未找到 acdf-daemon.exe".into();
             return;
         };
         match Command::new(&exe)
@@ -318,9 +321,6 @@ impl App {
         }
     }
 
-    fn now_t(&self) -> f64 {
-        self.t0.elapsed().as_secs_f64()
-    }
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -408,25 +408,29 @@ fn section_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.add_space(8.0);
 }
 
-/// Time axis relative to now; auto Y; no overlapping custom drawing.
+/// Stable time-series plot.
+/// X = seconds since the oldest sample in the buffer (0 = oldest, right = newest).
+/// Does NOT use wall-clock "now", so the chart only moves when new samples arrive.
 fn plot_time(
     ui: &mut egui::Ui,
     id: &str,
     height: f32,
-    now: f64,
+    t0: f64,
+    t1: f64,
     lines: Vec<(Color32, String, Vec<[f64; 2]>)>,
     y_name: &str,
 ) {
-    let x_fmt = |xm: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
-        let age = -xm.value;
+    let span = (t1 - t0).max(1.0);
+    let x_fmt = move |xm: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
+        let x = xm.value.clamp(0.0, span);
+        // label as age from the right edge (newest)
+        let age = span - x;
         if age < 0.5 {
             "现在".into()
         } else if age < 60.0 {
             format!("-{:.0}s", age)
-        } else if age < 3600.0 {
-            format!("-{:.0}m", age / 60.0)
         } else {
-            format!("-{:.1}h", age / 3600.0)
+            format!("-{:.0}m", age / 60.0)
         }
     };
     let y_fmt = |ym: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
@@ -442,21 +446,25 @@ fn plot_time(
 
     Plot::new(id)
         .height(height)
-        .allow_zoom(egui::Vec2b::FALSE)
-        .allow_drag(egui::Vec2b::FALSE)
-        .allow_scroll(egui::Vec2b::FALSE)
+        .allow_zoom(false)
+        .allow_drag(false)
+        .allow_scroll(false)
         .allow_boxed_zoom(false)
+        // Anchor X to the sample window [0, span]; Y grows with data
+        .include_x(0.0)
+        .include_x(span)
         .include_y(0.0)
+        .auto_bounds(egui::Vec2b::new(false, true))
         .legend(
             Legend::default()
                 .position(egui_plot::Corner::RightTop)
                 .text_style(egui::TextStyle::Small),
         )
-        .x_axis_label("时间（距现在）")
+        .x_axis_label("时间")
         .y_axis_label(y_name)
         .x_axis_formatter(x_fmt)
         .y_axis_formatter(y_fmt)
-        .set_margin_fraction(Vec2::new(0.06, 0.14))
+        .set_margin_fraction(Vec2::new(0.02, 0.08))
         .show_axes([true, true])
         .show_grid(true)
         .show(ui, |plot_ui| {
@@ -464,7 +472,11 @@ fn plot_time(
                 if pts.len() < 2 {
                     continue;
                 }
-                let rel: PlotPoints = pts.iter().map(|p| [p[0] - now, p[1]]).collect();
+                // x = t - t0 (oldest at left=0, newest at right=span)
+                let rel: PlotPoints = pts
+                    .iter()
+                    .map(|p| [(p[0] - t0).clamp(0.0, span), p[1].max(0.0)])
+                    .collect();
                 plot_ui.line(Line::new(rel).name(name).color(color).width(2.0));
             }
         });
@@ -472,28 +484,28 @@ fn plot_time(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let before = self.hist.len();
         self.poll();
-        ctx.request_repaint_after(Duration::from_millis(400));
+        // Only schedule next poll; no continuous animation frames
+        ctx.request_repaint_after(Duration::from_millis(1000));
+        if self.hist.len() != before {
+            ctx.request_repaint(); // one extra frame for new sample
+        }
 
-        // Top nav — airy
         egui::TopBottomPanel::top("nav")
-            .exact_height(56.0)
+            .exact_height(52.0)
             .frame(
                 Frame::new()
                     .fill(SURFACE)
                     .stroke(Stroke::new(1.0, BORDER))
-                    .inner_margin(Margin::symmetric(20, 0)),
+                    .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.vertical(|ui| {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(APP_NAME).size(16.0).strong().color(TEXT));
-                            ui.label(RichText::new(APP_FULL_NAME).size(12.0).color(MUTED));
-                        });
-                    });
-                    ui.add_space(28.0);
+                    ui.label(RichText::new(APP_NAME).size(16.0).strong().color(TEXT));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(APP_FULL_NAME).size(12.0).color(MUTED));
+                    ui.add_space(20.0);
                     for (t, lab) in [
                         (Tab::Monitor, "监控"),
                         (Tab::Whitelist, "白名单"),
@@ -502,14 +514,14 @@ impl eframe::App for App {
                     ] {
                         let sel = self.tab == t;
                         let label = if sel {
-                            RichText::new(lab).size(14.0).strong().color(ACCENT)
+                            RichText::new(lab).size(13.0).strong().color(ACCENT)
                         } else {
-                            RichText::new(lab).size(14.0).color(MUTED)
+                            RichText::new(lab).size(13.0).color(MUTED)
                         };
                         if ui.add(egui::SelectableLabel::new(sel, label)).clicked() {
                             self.tab = t;
                         }
-                        ui.add_space(16.0);
+                        ui.add_space(12.0);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (c, t) = if self.status.is_some() {
@@ -531,21 +543,24 @@ impl eframe::App for App {
             .frame(
                 Frame::new()
                     .fill(BG)
-                    .inner_margin(Margin::symmetric(24, 16)),
+                    .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
+                // Fill available space; scroll only if content taller than viewport
                 egui::ScrollArea::vertical()
                     .id_salt("scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
+                        // Critical: use full width of scroll area, never force wider min
+                        let w = ui.available_width();
+                        ui.set_max_width(w);
                         match self.tab {
                             Tab::Monitor => self.page_monitor(ui),
                             Tab::Whitelist => self.page_wl(ui),
                             Tab::Codex => self.page_codex(ui),
                             Tab::About => self.page_about(ui),
                         }
-                        ui.add_space(24.0);
+                        ui.add_space(12.0);
                     });
             });
 
@@ -601,41 +616,65 @@ impl App {
         }
 
         let s = self.status.clone().unwrap();
-        let now = self.now_t();
+        // Time window from actual buffer (stable; no crawling background)
+        let (t0, t1) = if let (Some(a), Some(b)) = (self.hist.front(), self.hist.back()) {
+            (a.t, b.t.max(a.t + 1.0))
+        } else {
+            (0.0, 60.0)
+        };
 
-        // KPI — one equal row
-        let gap = 12.0;
-        let n = 4.0;
-        let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor().max(120.0);
-        ui.horizontal(|ui| {
-            self.kpi_box(ui, w, "写盘", format!("{:.2}", s.write_bps / (1024.0 * 1024.0)), "MB/s", RED);
-            ui.add_space(gap);
-            self.kpi_box(ui, w, "读盘", format!("{:.2}", s.read_bps / (1024.0 * 1024.0)), "MB/s", BLUE);
-            ui.add_space(gap);
-            self.kpi_box(ui, w, "写 IOPS", format!("{:.0}", s.write_iops), "次/秒", AMBER);
-            ui.add_space(gap);
-            self.kpi_box(
-                ui,
-                w,
-                "今日告警",
-                format!("{} / {}", s.alert_write_today, s.alert_read_today),
-                "写 / 读",
-                PURPLE,
-            );
+        // KPI row: use columns so they always fit and share width equally
+        ui.columns(4, |cols| {
+            let vals = [
+                (
+                    "写盘",
+                    format!("{:.2}", s.write_bps / (1024.0 * 1024.0)),
+                    "MB/s",
+                    RED,
+                ),
+                (
+                    "读盘",
+                    format!("{:.2}", s.read_bps / (1024.0 * 1024.0)),
+                    "MB/s",
+                    BLUE,
+                ),
+                ("写 IOPS", format!("{:.0}", s.write_iops), "次/秒", AMBER),
+                (
+                    "今日告警",
+                    format!("{} / {}", s.alert_write_today, s.alert_read_today),
+                    "写 / 读",
+                    PURPLE,
+                ),
+            ];
+            for (i, (lab, val, unit, c)) in vals.into_iter().enumerate() {
+                cols[i].push_id(i, |ui| {
+                    card().show(ui, |ui| {
+                        ui.set_min_height(56.0);
+                        ui.label(RichText::new(lab).size(12.0).color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(val).size(20.0).strong().color(c));
+                            ui.label(RichText::new(unit).size(12.0).color(MUTED));
+                        });
+                    });
+                });
+            }
         });
 
-        ui.add_space(16.0);
+        ui.add_space(12.0);
 
-        // Disk throughput
+        // Chart height scales with window so content fits better
+        let chart_h = (ui.available_height() * 0.22).clamp(120.0, 220.0);
+
         card().show(ui, |ui| {
-            section_title(ui, "磁盘吞吐", "最近约 3 分钟 · 横轴为距现在的时间");
+            section_title(ui, "磁盘吞吐", "左侧更早 · 右侧最新 · 仅有新数据时更新");
             let w_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t, p.write_mb]).collect();
             let r_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t, p.read_mb]).collect();
             plot_time(
                 ui,
                 "disk",
-                180.0,
-                now,
+                chart_h,
+                t0,
+                t1,
                 vec![
                     (RED, "写盘".into(), w_line),
                     (BLUE, "读盘".into(), r_line),
@@ -644,11 +683,10 @@ impl App {
             );
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Process write
         card().show(ui, |ui| {
-            section_title(ui, "进程写盘趋势", "按近期峰值自动更新 Top 进程");
+            section_title(ui, "进程写盘", "Top 写盘进程");
             let lines: Vec<_> = self
                 .series_w
                 .iter()
@@ -665,15 +703,14 @@ impl App {
             if lines.is_empty() {
                 ui.label(RichText::new("采集中…").color(MUTED));
             } else {
-                plot_time(ui, "pw", 170.0, now, lines, "MB/s");
+                plot_time(ui, "pw", chart_h, t0, t1, lines, "MB/s");
             }
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Process read (best-effort from writer list until IPC has top_readers)
         card().show(ui, |ui| {
-            section_title(ui, "进程读盘趋势", "Top 读盘进程（扫盘场景）");
+            section_title(ui, "进程读盘", "Top 读盘进程");
             let names = if self.series_r.is_empty() {
                 self.series_w.clone()
             } else {
@@ -694,117 +731,92 @@ impl App {
             if lines.is_empty() {
                 ui.label(RichText::new("采集中…").color(MUTED));
             } else {
-                plot_time(ui, "pr", 170.0, now, lines, "MB/s");
+                plot_time(ui, "pr", chart_h, t0, t1, lines, "MB/s");
             }
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // Bottom two columns with equal width
-        let avail = ui.available_width();
-        let col_w = ((avail - 14.0) / 2.0).max(280.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(col_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    card().show(ui, |ui| {
-                        ui.set_width(col_w - 8.0);
-                        section_title(ui, "当前进程", "");
-                        egui::Grid::new("proc")
-                            .num_columns(4)
-                            .spacing([16.0, 8.0])
-                            .striped(true)
-                            .min_col_width(56.0)
-                            .show(ui, |ui| {
-                                for h in ["进程", "PID", "写", "读"] {
-                                    ui.label(RichText::new(h).size(11.0).color(MUTED));
-                                }
-                                ui.end_row();
-                                for t in &s.top_writers {
-                                    ui.label(RichText::new(&t.name).size(13.0));
-                                    ui.label(
-                                        RichText::new(if t.pid > 0 {
-                                            t.pid.to_string()
-                                        } else {
-                                            "—".into()
-                                        })
-                                        .size(12.0)
-                                        .color(MUTED),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.2}", t.write_mb_s))
-                                            .size(13.0)
-                                            .color(RED),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{:.2}", t.read_mb_s))
-                                            .size(13.0)
-                                            .color(BLUE),
-                                    );
-                                    ui.end_row();
-                                }
-                                if s.top_writers.is_empty() {
-                                    ui.label(RichText::new("暂无数据").color(MUTED));
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                },
-            );
-            ui.add_space(14.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(col_w, 0.0),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    card().show(ui, |ui| {
-                        ui.set_width(col_w - 8.0);
-                        section_title(ui, "最近告警", "");
-                        if self.alerts.is_empty() {
-                            ui.label(RichText::new("暂无告警").size(13.0).color(MUTED));
-                        }
-                        for a in self.alerts.iter().take(6) {
-                            let ago = a.at.elapsed().as_secs();
-                            let ago = if ago < 60 {
-                                format!("{ago} 秒前")
+        // Stack on narrow windows; side-by-side when wide enough
+        let wide = ui.available_width() >= 720.0;
+        if wide {
+            ui.columns(2, |cols| {
+                cols[0].push_id("proc_col", |ui| self.panel_procs(ui, &s));
+                cols[1].push_id("alert_col", |ui| self.panel_alerts(ui));
+            });
+        } else {
+            self.panel_procs(ui, &s);
+            ui.add_space(12.0);
+            self.panel_alerts(ui);
+        }
+    }
+
+    fn panel_procs(&self, ui: &mut egui::Ui, s: &StatusSnapshot) {
+        card().show(ui, |ui| {
+            section_title(ui, "当前进程", "");
+            egui::Grid::new("proc")
+                .num_columns(4)
+                .spacing([12.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for h in ["进程", "PID", "写", "读"] {
+                        ui.label(RichText::new(h).size(11.0).color(MUTED));
+                    }
+                    ui.end_row();
+                    for t in &s.top_writers {
+                        ui.label(RichText::new(&t.name).size(13.0));
+                        ui.label(
+                            RichText::new(if t.pid > 0 {
+                                t.pid.to_string()
                             } else {
-                                format!("{} 分钟前", ago / 60)
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&a.head).size(13.0).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(RichText::new(ago).size(11.0).color(MUTED));
-                                    },
-                                );
-                            });
-                            ui.label(RichText::new(&a.detail).size(12.0).color(MUTED));
-                            ui.add_space(10.0);
-                        }
-                    });
-                },
-            );
+                                "—".into()
+                            })
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.2}", t.write_mb_s))
+                                .size(13.0)
+                                .color(RED),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.2}", t.read_mb_s))
+                                .size(13.0)
+                                .color(BLUE),
+                        );
+                        ui.end_row();
+                    }
+                    if s.top_writers.is_empty() {
+                        ui.label(RichText::new("暂无数据").color(MUTED));
+                        ui.end_row();
+                    }
+                });
         });
     }
 
-    fn kpi_box(&self, ui: &mut egui::Ui, width: f32, label: &str, val: String, unit: &str, c: Color32) {
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 72.0),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                card().show(ui, |ui| {
-                    ui.set_min_size(Vec2::new(width - 6.0, 56.0));
-                    ui.label(RichText::new(label).size(12.0).color(MUTED));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(val).size(22.0).strong().color(c));
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(unit).size(12.0).color(MUTED));
+    fn panel_alerts(&self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            section_title(ui, "最近告警", "");
+            if self.alerts.is_empty() {
+                ui.label(RichText::new("暂无告警").size(13.0).color(MUTED));
+            }
+            for a in self.alerts.iter().take(6) {
+                let ago = a.at.elapsed().as_secs();
+                let ago = if ago < 60 {
+                    format!("{ago} 秒前")
+                } else {
+                    format!("{} 分钟前", ago / 60)
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&a.head).size(13.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(ago).size(11.0).color(MUTED));
                     });
                 });
-            },
-        );
+                ui.label(RichText::new(&a.detail).size(12.0).color(MUTED));
+                ui.add_space(8.0);
+            }
+        });
     }
 
     fn page_wl(&mut self, ui: &mut egui::Ui) {
