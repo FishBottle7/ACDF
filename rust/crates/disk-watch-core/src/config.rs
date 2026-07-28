@@ -24,13 +24,22 @@ pub struct Config {
     pub read_bytes_threshold: u64,
     pub read_write_ratio: f64,
     pub read_sustain_sec: u32,
+    /// Preferred sample period in milliseconds (PDH poll). Default 500.
+    pub sample_interval_ms: u32,
+    /// Legacy seconds; if set in JSON without sample_interval_ms, converted to ms.
+    #[serde(default)]
     pub sample_interval_sec: u32,
     pub cooldown_sec: u32,
     pub persist_stats: bool,
-    /// Daemon may *notify* about codex log files. Never auto-shield.
+    /// Daemon may *notify* about codex log files. Never auto-shield without auto_guard.
     pub codex_notify: bool,
+    /// When true: restore logs when codex process appears; hard-shield after it exits.
+    /// Pair with codex launcher wrapper to avoid start-race (restore-before-exec).
+    pub codex_auto_guard: bool,
     pub codex_home: PathBuf,
     pub codex_scan_period_sec: u32,
+    /// Seconds after codex exit before auto hard-shield (avoid thrash on restart).
+    pub codex_guard_grace_sec: u32,
     pub whitelist_reload_sec: u32,
     pub data_dir: PathBuf,
 }
@@ -45,14 +54,17 @@ impl Default for Config {
             read_bytes_threshold: 50 * 1024 * 1024,
             read_write_ratio: 5.0,
             read_sustain_sec: 3,
-            sample_interval_sec: 1,
+            sample_interval_ms: 500,
+            sample_interval_sec: 0,
             cooldown_sec: 60,
             persist_stats: false,
             codex_notify: false,
+            codex_auto_guard: false,
             codex_home: directories::UserDirs::new()
                 .map(|u| u.home_dir().join(".codex"))
                 .unwrap_or_else(|| PathBuf::from(r".\.codex")),
             codex_scan_period_sec: 60,
+            codex_guard_grace_sec: 8,
             whitelist_reload_sec: 30,
             data_dir: dd,
         }
@@ -90,6 +102,12 @@ impl Config {
             // when false, leave default false (do not force off if only false present with notify true — handled above)
             c.codex_notify = b;
         }
+        if let Some(b) = bool_key(v, &["codex_auto_guard", "CodexAutoGuard"]) {
+            c.codex_auto_guard = b;
+        }
+        if let Some(n) = u64_key(v, &["codex_guard_grace_sec", "CodexGuardGraceSec"]) {
+            c.codex_guard_grace_sec = n.max(2) as u32;
+        }
 
         if let Some(n) = u64_key(v, &["write_bytes_threshold", "WriteBytesThreshold"]) {
             c.write_bytes_threshold = n;
@@ -109,8 +127,12 @@ impl Config {
         if let Some(n) = u64_key(v, &["read_sustain_sec", "ReadSustainSec"]) {
             c.read_sustain_sec = n as u32;
         }
-        if let Some(n) = u64_key(v, &["sample_interval_sec", "SampleInterval"]) {
-            c.sample_interval_sec = n.max(1) as u32;
+        if let Some(n) = u64_key(v, &["sample_interval_ms", "SampleIntervalMs"]) {
+            c.sample_interval_ms = n.clamp(200, 10_000) as u32;
+        } else if let Some(n) = u64_key(v, &["sample_interval_sec", "SampleInterval"]) {
+            // legacy: seconds → ms
+            c.sample_interval_sec = n as u32;
+            c.sample_interval_ms = (n.max(1) * 1000).min(10_000) as u32;
         }
         if let Some(n) = u64_key(v, &["cooldown_sec", "CooldownSec"]) {
             c.cooldown_sec = n as u32;
@@ -150,6 +172,18 @@ impl Config {
     }
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         fs::create_dir_all(&self.data_dir)
+    }
+
+    /// Effective poll period (ms), never below 200.
+    pub fn sample_period_ms(&self) -> u64 {
+        let ms = if self.sample_interval_ms > 0 {
+            self.sample_interval_ms
+        } else if self.sample_interval_sec > 0 {
+            self.sample_interval_sec.saturating_mul(1000)
+        } else {
+            500
+        };
+        u64::from(ms).clamp(200, 10_000)
     }
 }
 
@@ -198,6 +232,6 @@ mod tests {
         let c = Config::from_json_value(&v);
         assert_eq!(c.write_bytes_threshold, 1048576);
         assert_eq!(c.cooldown_sec, 30);
-        assert_eq!(c.sample_interval_sec, 2);
+        assert_eq!(c.sample_period_ms(), 2000);
     }
 }

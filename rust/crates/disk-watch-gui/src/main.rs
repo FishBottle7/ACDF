@@ -2,11 +2,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use disk_watch_core::{
-    codex_list_candidates, codex_restore_latest, codex_shield, Config, Request, Response,
-    StatusSnapshot, APP_FULL_NAME, APP_NAME, IPC_ADDR,
+    codex_is_shielded, codex_list_candidates, codex_list_shielded, codex_restore_latest,
+    codex_shield, Config, RankSnapshot, Request, Response, StatusSnapshot, APP_FULL_NAME,
+    APP_NAME, IPC_ADDR,
 };
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
-use egui_plot::{Line, Plot, PlotPoints};
+use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -14,8 +15,11 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const HIST: usize = 180;
+/// Visible sliding window (seconds). Older samples are dropped — no axis squeeze.
+const WINDOW_SEC: f64 = 180.0;
+const HIST: usize = 200; // slightly > window for edge samples
 const TOP_N: usize = 5;
+const RANK_N: usize = 15;
 
 // Light palette — clean commercial tools (Linear / Vercel-ish)
 const BG: Color32 = Color32::from_rgb(250, 250, 251);
@@ -80,27 +84,33 @@ fn human_alert(raw: &str) -> (String, String) {
     };
     let w = num_after(raw, "w=");
     let r = num_after(raw, "r=");
+    let iops = num_after(raw, "iops=");
     let dur = int_after(raw, "dur=");
-    let rate = match kind {
-        "写盘" => w.map(|x| format!("{x:.1} MB/s")).unwrap_or_default(),
-        "扫盘" => r.map(|x| format!("{x:.1} MB/s")).unwrap_or_default(),
-        _ => String::new(),
-    };
-    let head = match (rate.is_empty(), dur) {
-        (false, Some(d)) => format!("{kind}  {rate} · {d}s"),
-        (false, None) => format!("{kind}  {rate}"),
-        _ => kind.into(),
-    };
+    let mut parts = vec![kind.to_string()];
+    if let Some(x) = w {
+        parts.push(format!("写 {x:.1} MB/s"));
+    }
+    if let Some(x) = r {
+        parts.push(format!("读 {x:.1} MB/s"));
+    }
+    if let Some(x) = iops {
+        if x > 0.0 {
+            parts.push(format!("IOPS {x:.0}"));
+        }
+    }
+    if let Some(d) = dur {
+        parts.push(format!("持续 {d}s"));
+    }
+    let head = parts.join(" · ");
     let detail = raw
         .split("top=")
         .nth(1)
         .map(|s| {
             s.split(',')
-                .take(3)
                 .map(str::trim)
                 .filter(|x| !x.is_empty())
                 .collect::<Vec<_>>()
-                .join("  ·  ")
+                .join("\n")
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "—".into());
@@ -139,12 +149,14 @@ struct Sample {
 struct AlertRow {
     head: String,
     detail: String,
+    raw: String,
     at: Instant,
 }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Monitor,
+    Rank,
     Whitelist,
     Codex,
     About,
@@ -168,6 +180,11 @@ struct App {
     series_r: Vec<String>,
     alerts: VecDeque<AlertRow>,
     last_raw: Option<String>,
+    /// Chart-session local peaks (for series pick only)
+    last_sample_t: Option<f64>,
+    /// Persistent rank from daemon (`%LOCALAPPDATA%\ACDF\rank.json`)
+    rank: RankSnapshot,
+    last_rank_poll: Instant,
 }
 
 impl Default for App {
@@ -192,7 +209,33 @@ impl Default for App {
             series_r: Vec::new(),
             alerts: VecDeque::new(),
             last_raw: None,
+            last_sample_t: None,
+            rank: RankSnapshot::default(),
+            last_rank_poll: Instant::now() - Duration::from_secs(30),
         }
+    }
+}
+
+fn fmt_clock(unix: f64) -> String {
+    let secs = unix.floor() as i64;
+    chrono::DateTime::from_timestamp(secs, 0)
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("{secs}"))
+}
+
+fn fmt_mb(v: f64) -> String {
+    if v >= 1024.0 {
+        format!("{:.2} GB", v / 1024.0)
+    } else if v >= 100.0 {
+        format!("{v:.0} MB")
+    } else if v >= 10.0 {
+        format!("{v:.1} MB")
+    } else {
+        format!("{v:.2} MB")
     }
 }
 
@@ -202,6 +245,10 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
+        let write_mb = s.write_bps / (1024.0 * 1024.0);
+        let read_mb = s.read_bps / (1024.0 * 1024.0);
+        self.last_sample_t = Some(t_unix);
+
         let mut tops_w = HashMap::new();
         let mut tops_r = HashMap::new();
         for p in s.top_writers.iter().take(TOP_N) {
@@ -217,15 +264,24 @@ impl App {
         }
         self.hist.push_back(Sample {
             t_unix,
-            write_mb: s.write_bps / (1024.0 * 1024.0),
-            read_mb: s.read_bps / (1024.0 * 1024.0),
+            write_mb,
+            read_mb,
             tops_w,
             tops_r,
         });
+        // Drop anything older than the sliding window (lazy keep)
+        let cut = t_unix - WINDOW_SEC;
+        while self
+            .hist
+            .front()
+            .map(|p| p.t_unix < cut)
+            .unwrap_or(false)
+        {
+            self.hist.pop_front();
+        }
         while self.hist.len() > HIST {
             self.hist.pop_front();
         }
-        // Always re-rank so curves track current top apps
         self.rerank_series();
 
         if let Some(raw) = &s.last_alert {
@@ -234,9 +290,10 @@ impl App {
                 self.alerts.push_front(AlertRow {
                     head,
                     detail,
+                    raw: raw.clone(),
                     at: Instant::now(),
                 });
-                while self.alerts.len() > 8 {
+                while self.alerts.len() > 12 {
                     self.alerts.pop_back();
                 }
                 self.last_raw = Some(raw.clone());
@@ -249,10 +306,12 @@ impl App {
         let mut peak_r: HashMap<String, f64> = HashMap::new();
         for p in &self.hist {
             for (n, v) in &p.tops_w {
-                *peak_w.entry(n.clone()).or_insert(0.0) = peak_w.get(n).copied().unwrap_or(0.0).max(*v);
+                *peak_w.entry(n.clone()).or_insert(0.0) =
+                    peak_w.get(n).copied().unwrap_or(0.0).max(*v);
             }
             for (n, v) in &p.tops_r {
-                *peak_r.entry(n.clone()).or_insert(0.0) = peak_r.get(n).copied().unwrap_or(0.0).max(*v);
+                *peak_r.entry(n.clone()).or_insert(0.0) =
+                    peak_r.get(n).copied().unwrap_or(0.0).max(*v);
             }
         }
         let mut vw: Vec<_> = peak_w.into_iter().collect();
@@ -264,7 +323,9 @@ impl App {
     }
 
     fn poll(&mut self) {
-        if self.last_poll.elapsed() < Duration::from_millis(1000) {
+        // Match daemon cadence (default 500ms) so UI isn't the bottleneck
+        let period = Duration::from_millis(self.cfg.sample_period_ms().max(200));
+        if self.last_poll.elapsed() < period {
             return;
         }
         self.last_poll = Instant::now();
@@ -283,6 +344,17 @@ impl App {
             Err(e) => {
                 self.err = Some(e);
                 self.status = None;
+            }
+        }
+        // Rank is heavier / changes slowly — every 3s
+        if self.last_rank_poll.elapsed() >= Duration::from_secs(3) {
+            self.last_rank_poll = Instant::now();
+            if let Ok(r) = rpc(Request::Rank) {
+                if r.ok {
+                    if let Some(rank) = r.rank {
+                        self.rank = rank;
+                    }
+                }
             }
         }
     }
@@ -399,6 +471,59 @@ fn section_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.add_space(8.0);
 }
 
+/// One rank column: numbered rows + bar, no RTL overlay.
+fn rank_list_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    sub: &str,
+    rows: &[(String, f64)],
+    max_v: f64,
+    bar_color: Color32,
+) {
+    card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        section_title(ui, title, sub);
+        if rows.is_empty() {
+            ui.label(RichText::new("暂无数据").color(MUTED));
+            return;
+        }
+        for (i, (name, mb)) in rows.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{:>2}.", i + 1))
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                // name takes remaining; value fixed on the right without RTL layout
+                let val = fmt_mb(*mb);
+                let val_w = 72.0_f32;
+                let name_w = (ui.available_width() - val_w - 8.0).max(40.0);
+                ui.add_sized(
+                    [name_w, 18.0],
+                    egui::Label::new(RichText::new(name).size(13.0).color(TEXT)).truncate(),
+                );
+                ui.add_sized(
+                    [val_w, 18.0],
+                    egui::Label::new(RichText::new(val).size(13.0).color(bar_color)),
+                );
+            });
+            let track_w = ui.available_width().max(8.0);
+            let frac = (*mb / max_v).clamp(0.0, 1.0) as f32;
+            let (track, _) =
+                ui.allocate_exact_size(Vec2::new(track_w, 5.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(track, 2.0, Color32::from_rgb(244, 244, 245));
+            let fill = egui::Rect::from_min_size(
+                track.min,
+                Vec2::new((track.width() * frac).max(2.0), track.height()),
+            );
+            ui.painter()
+                .rect_filled(fill, 2.0, bar_color.linear_multiply(0.65));
+            ui.add_space(8.0);
+        }
+    });
+}
+
 /// Legend drawn *above* the plot so it never covers curves.
 fn legend_row(ui: &mut egui::Ui, lines: &[(Color32, String, Vec<[f64; 2]>)]) {
     ui.horizontal_wrapped(|ui| {
@@ -414,7 +539,29 @@ fn legend_row(ui: &mut egui::Ui, lines: &[(Color32, String, Vec<[f64; 2]>)]) {
     });
 }
 
-/// Wall-clock X axis (HH:mm:ss). Legend outside. Curves only change with new samples.
+/// Nearest sample on a series by X (unix seconds) → (t, y).
+fn nearest_sample(pts: &[[f64; 2]], x: f64) -> Option<(f64, f64)> {
+    if pts.is_empty() {
+        return None;
+    }
+    let mut best = &pts[0];
+    let mut best_d = (pts[0][0] - x).abs();
+    for p in pts.iter().skip(1) {
+        let d = (p[0] - x).abs();
+        if d < best_d {
+            best_d = d;
+            best = p;
+        }
+    }
+    if best_d <= 2.5 {
+        Some((best[0], best[1].max(0.0)))
+    } else {
+        None
+    }
+}
+
+/// Sliding window: grows from first sample, then scrolls left after WINDOW_SEC.
+/// X never starts before real data (no pre-start blank). Only visible points drawn.
 fn plot_time(
     ui: &mut egui::Ui,
     id: &str,
@@ -424,6 +571,41 @@ fn plot_time(
 ) {
     legend_row(ui, &lines);
     ui.add_space(4.0);
+
+    let mut data_min = f64::INFINITY;
+    let mut data_max = f64::NEG_INFINITY;
+    for (_, _, pts) in &lines {
+        for p in pts {
+            data_min = data_min.min(p[0]);
+            data_max = data_max.max(p[0]);
+        }
+    }
+    let (t_min, t_max) = if data_min.is_finite() && data_max.is_finite() {
+        // Never show time before first real sample; cap span at WINDOW_SEC
+        let t_max = data_max;
+        let t_min = data_min.max(t_max - WINDOW_SEC);
+        (t_min, t_max)
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        (now, now + 1.0)
+    };
+    // Minimum span so a single point still has a valid axis
+    let span = (t_max - t_min).max(1.0);
+    let x0 = t_min - 0.15;
+    let x1 = t_min + span + 0.15;
+
+    let mut y_hi = 1.0_f64;
+    for (_, _, pts) in &lines {
+        for p in pts {
+            if p[0] >= t_min - 0.5 && p[0] <= t_max + 0.5 {
+                y_hi = y_hi.max(p[1].max(0.0));
+            }
+        }
+    }
+    y_hi = (y_hi * 1.12).max(0.5);
 
     let y_fmt = |ym: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
         let v = ym.value;
@@ -435,56 +617,118 @@ fn plot_time(
             format!("{v:.2}")
         }
     };
-    let x_fmt = |xm: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| {
-        // xm.value is unix seconds
-        let secs = xm.value.floor() as i64;
-        chrono::DateTime::from_timestamp(secs, 0)
-            .map(|dt| {
-                dt.with_timezone(&chrono::Local)
-                    .format("%H:%M:%S")
-                    .to_string()
-            })
-            .unwrap_or_else(|| format!("{secs}"))
-    };
+    let x_fmt = |xm: egui_plot::GridMark, _r: &std::ops::RangeInclusive<f64>| fmt_clock(xm.value);
 
-    Plot::new(id)
+    // Keep full series for hover nearest-lookup; only draw visible slice.
+    let lines_for_hover = lines.clone();
+
+    let plot_resp = Plot::new(id)
         .height(height)
         .allow_zoom(false)
         .allow_drag(false)
         .allow_scroll(false)
         .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
         .include_y(0.0)
-        .auto_bounds(true)
-        // no built-in legend (we draw legend_row above so it never covers curves)
+        // X is fixed window (set below); Y auto-fits visible data only
+        .auto_bounds([false, true])
+        .show_x(false) // disable clipped in-plot hover text
+        .show_y(false)
         .show_axes([true, true])
         .show_grid(true)
         .x_axis_label("时间")
         .y_axis_label(y_name)
         .x_axis_formatter(x_fmt)
         .y_axis_formatter(y_fmt)
-        .set_margin_fraction(Vec2::new(0.02, 0.06))
+        .set_margin_fraction(Vec2::new(0.01, 0.08))
         .show(ui, |plot_ui| {
+            plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, 0.0], [x1, y_hi]));
+            plot_ui.set_auto_bounds([false, false]);
             for (color, name, pts) in lines {
-                if pts.len() < 2 {
-                    continue;
-                }
-                let pp: PlotPoints = pts
-                    .iter()
+                let visible: Vec<[f64; 2]> = pts
+                    .into_iter()
+                    .filter(|p| p[0] >= t_min - 1.0 && p[0] <= t_max + 1.0)
                     .map(|p| [p[0], p[1].max(0.0)])
                     .collect();
+                if visible.len() < 2 {
+                    continue;
+                }
+                let pp: PlotPoints = visible.into_iter().collect();
                 plot_ui.line(Line::new(pp).name(name).color(color).width(2.0));
             }
         });
+
+    // Crosshair + markers; tooltip via Layer (not clipped by plot, survives response lifecycle)
+    if plot_resp.response.hovered() {
+        if let Some(ptr) = plot_resp.response.hover_pos() {
+            let pt = plot_resp.transform.value_from_position(ptr);
+            let frame = *plot_resp.transform.frame();
+            let painter = ui.painter().with_clip_rect(frame);
+
+            painter.vline(
+                ptr.x,
+                frame.y_range(),
+                Stroke::new(1.25, Color32::from_rgba_unmultiplied(37, 99, 235, 180)),
+            );
+
+            let mut rows: Vec<(Color32, String, f64)> = Vec::new();
+            for (color, name, pts) in &lines_for_hover {
+                if let Some((_sx, y)) = nearest_sample(pts, pt.x) {
+                    let sp = plot_resp
+                        .transform
+                        .position_from_point(&PlotPoint::new(pt.x, y));
+                    let mx = ptr.x;
+                    let my = sp.y.clamp(frame.top() + 2.0, frame.bottom() - 2.0);
+                    painter.circle_filled(
+                        egui::pos2(mx, my),
+                        3.5,
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 230),
+                    );
+                    painter.circle_stroke(egui::pos2(mx, my), 3.5, Stroke::new(1.0, SURFACE));
+                    rows.push((*color, name.clone(), y));
+                }
+            }
+
+            let time_s = fmt_clock(pt.x);
+            let tip_id = egui::Id::new(("plot_tip", id));
+            egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), tip_id, |ui| {
+                ui.set_max_width(240.0);
+                ui.label(RichText::new(format!("时间  {time_s}")).size(12.0).strong());
+                if rows.is_empty() {
+                    ui.label(
+                        RichText::new(format!("速度  {:.2} MB/s", pt.y.max(0.0)))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                } else {
+                    for (c, name, y) in &rows {
+                        ui.horizontal(|ui| {
+                            let (r, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 3.0), egui::Sense::hover());
+                            ui.painter().rect_filled(r, 1.0, *c);
+                            ui.label(
+                                RichText::new(format!("{name}  {y:.2} MB/s"))
+                                    .size(12.0)
+                                    .color(TEXT),
+                            );
+                        });
+                    }
+                }
+            });
+            // Keep repainting while hovering so line + tip track the pointer
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let before = self.hist.len();
         self.poll();
-        // Only schedule next poll; no continuous animation frames
-        ctx.request_repaint_after(Duration::from_millis(1000));
+        let repaint = Duration::from_millis(self.cfg.sample_period_ms().max(200));
+        ctx.request_repaint_after(repaint);
         if self.hist.len() != before {
-            ctx.request_repaint(); // one extra frame for new sample
+            ctx.request_repaint();
         }
 
         egui::TopBottomPanel::top("nav")
@@ -503,6 +747,7 @@ impl eframe::App for App {
                     ui.add_space(20.0);
                     for (t, lab) in [
                         (Tab::Monitor, "监控"),
+                        (Tab::Rank, "排行"),
                         (Tab::Whitelist, "白名单"),
                         (Tab::Codex, "Codex"),
                         (Tab::About, "关于"),
@@ -551,6 +796,7 @@ impl eframe::App for App {
                         ui.set_max_width(w);
                         match self.tab {
                             Tab::Monitor => self.page_monitor(ui),
+                            Tab::Rank => self.page_rank(ui),
                             Tab::Whitelist => self.page_wl(ui),
                             Tab::Codex => self.page_codex(ui),
                             Tab::About => self.page_about(ui),
@@ -653,7 +899,11 @@ impl App {
         let chart_h = (ui.available_height() * 0.20).clamp(130.0, 200.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "磁盘吞吐", "横轴为真实时间");
+            section_title(
+                ui,
+                "磁盘吞吐",
+                &format!("从启动起最多 {} 秒 · 满窗后左滚", WINDOW_SEC as u32),
+            );
             let w_line: Vec<[f64; 2]> = self
                 .hist
                 .iter()
@@ -675,7 +925,7 @@ impl App {
         ui.add_space(12.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "进程写盘", "Top 写盘");
+            section_title(ui, "进程写盘", "Top 写盘 · 固定时间窗");
             let lines: Vec<_> = self
                 .series_w
                 .iter()
@@ -689,7 +939,7 @@ impl App {
                     (color_i(i), name.clone(), pts)
                 })
                 .collect();
-            if lines.len() < 1 || lines.iter().all(|(_, _, p)| p.len() < 2) {
+            if lines.is_empty() || lines.iter().all(|(_, _, p)| p.len() < 2) {
                 ui.label(RichText::new("采集中…").color(MUTED));
             } else {
                 plot_time(ui, "pw", chart_h, lines, "MB/s");
@@ -699,7 +949,7 @@ impl App {
         ui.add_space(12.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "进程读盘", "Top 读盘");
+            section_title(ui, "进程读盘", "Top 读盘 · 固定时间窗");
             let names = if self.series_r.is_empty() {
                 self.series_w.clone()
             } else {
@@ -725,33 +975,42 @@ impl App {
         });
 
         ui.add_space(12.0);
-
-        // Tight side-by-side: no large empty middle (use horizontal + fixed share)
+        // Side-by-side, each half fills the row
         let full = ui.available_width();
         let gap = 12.0;
-        let half = ((full - gap) / 2.0).max(200.0);
-        ui.horizontal(|ui| {
-            ui.allocate_ui(Vec2::new(half, 0.0), |ui| {
-                ui.set_min_width(half);
-                ui.set_max_width(half);
-                self.panel_procs(ui, &s);
-            });
+        let half = ((full - gap) * 0.5).max(240.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(half, 0.0),
+                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
+                |ui| {
+                    ui.set_min_width(half);
+                    ui.set_max_width(half);
+                    self.panel_procs(ui, &s);
+                },
+            );
             ui.add_space(gap);
-            ui.allocate_ui(Vec2::new(half, 0.0), |ui| {
-                ui.set_min_width(half);
-                ui.set_max_width(half);
-                self.panel_alerts(ui);
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(half, 0.0),
+                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
+                |ui| {
+                    ui.set_min_width(half);
+                    ui.set_max_width(half);
+                    self.panel_alerts(ui);
+                },
+            );
         });
     }
 
     fn panel_procs(&self, ui: &mut egui::Ui, s: &StatusSnapshot) {
         card().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             section_title(ui, "当前进程", "");
             egui::Grid::new("proc")
                 .num_columns(4)
-                .spacing([12.0, 6.0])
+                .spacing([10.0, 6.0])
                 .striped(true)
+                .min_col_width(40.0)
                 .show(ui, |ui| {
                     for h in ["进程", "PID", "写", "读"] {
                         ui.label(RichText::new(h).size(11.0).color(MUTED));
@@ -790,26 +1049,121 @@ impl App {
 
     fn panel_alerts(&self, ui: &mut egui::Ui) {
         card().show(ui, |ui| {
-            section_title(ui, "最近告警", "");
+            ui.set_min_width(ui.available_width());
+            section_title(ui, "最近告警", &format!("{} 条", self.alerts.len()));
             if self.alerts.is_empty() {
                 ui.label(RichText::new("暂无告警").size(13.0).color(MUTED));
+                return;
             }
-            for a in self.alerts.iter().take(6) {
+            for a in self.alerts.iter().take(8) {
                 let ago = a.at.elapsed().as_secs();
                 let ago = if ago < 60 {
                     format!("{ago} 秒前")
-                } else {
+                } else if ago < 3600 {
                     format!("{} 分钟前", ago / 60)
+                } else {
+                    format!("{} 小时前", ago / 3600)
                 };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&a.head).size(13.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(ago).size(11.0).color(MUTED));
-                    });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&a.head).size(13.0).strong().color(TEXT));
+                    ui.label(RichText::new(ago).size(11.0).color(MUTED));
                 });
-                ui.label(RichText::new(&a.detail).size(12.0).color(MUTED));
-                ui.add_space(8.0);
+                // Detail wraps; full raw only on hover (half-width friendly)
+                let detail = a.detail.replace('\n', " · ");
+                ui.add(
+                    egui::Label::new(RichText::new(&detail).size(12.0).color(MUTED))
+                        .wrap()
+                        .selectable(true),
+                )
+                .on_hover_text(&a.raw);
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
             }
+        });
+    }
+
+    fn page_rank(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if btn(ui, "清零累计").clicked() {
+                match rpc(Request::RankReset) {
+                    Ok(r) if r.ok => {
+                        self.rank = RankSnapshot::default();
+                        self.note = "排行累计已清零（已写盘）".into();
+                        self.last_rank_poll = Instant::now() - Duration::from_secs(30);
+                    }
+                    Ok(r) => self.note = r.error.unwrap_or_else(|| "清零失败".into()),
+                    Err(e) => self.note = e,
+                }
+            }
+            ui.add_space(8.0);
+            if btn(ui, "刷新").clicked() {
+                self.last_rank_poll = Instant::now() - Duration::from_secs(30);
+            }
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(
+                    "物理盘累计 · 进程=按 Top 速率分摊物理盘份额（非 Process IO 原值）",
+                )
+                .size(12.0)
+                .color(MUTED),
+            );
+        });
+        ui.add_space(12.0);
+
+        ui.columns(2, |cols| {
+            cols[0].push_id("kpi_w", |ui| {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("累计总写盘").size(12.0).color(MUTED));
+                    ui.label(
+                        RichText::new(fmt_mb(self.rank.disk_w_mb))
+                            .size(22.0)
+                            .strong()
+                            .color(RED),
+                    );
+                });
+            });
+            cols[1].push_id("kpi_r", |ui| {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("累计总读盘").size(12.0).color(MUTED));
+                    ui.label(
+                        RichText::new(fmt_mb(self.rank.disk_r_mb))
+                            .size(22.0)
+                            .strong()
+                            .color(BLUE),
+                    );
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        let writers: Vec<(String, f64)> = self
+            .rank
+            .procs_w
+            .iter()
+            .take(RANK_N)
+            .map(|e| (e.name.clone(), e.mb))
+            .collect();
+        let readers: Vec<(String, f64)> = self
+            .rank
+            .procs_r
+            .iter()
+            .take(RANK_N)
+            .map(|e| (e.name.clone(), e.mb))
+            .collect();
+        let max_w = writers.first().map(|(_, v)| *v).unwrap_or(1.0).max(0.01);
+        let max_r = readers.first().map(|(_, v)| *v).unwrap_or(1.0).max(0.01);
+
+        // Two side-by-side cards via columns (avoids horizontal+height0 stacking)
+        ui.columns(2, |cols| {
+            cols[0].push_id("rank_w", |ui| {
+                rank_list_card(ui, "写盘排行", "累计写量", &writers, max_w, RED);
+            });
+            cols[1].push_id("rank_r", |ui| {
+                rank_list_card(ui, "读盘排行", "累计读量", &readers, max_r, BLUE);
+            });
         });
     }
 
@@ -883,31 +1237,107 @@ impl App {
     }
 
     fn page_codex(&mut self, ui: &mut egui::Ui) {
+        let shielded = codex_list_shielded(&self.cfg.codex_home);
+        let is_on = codex_is_shielded(&self.cfg.codex_home);
+        let auto = self
+            .status
+            .as_ref()
+            .map(|s| s.codex_auto_guard)
+            .unwrap_or(self.cfg.codex_auto_guard);
+        let running = self
+            .status
+            .as_ref()
+            .map(|s| s.codex_running)
+            .unwrap_or(false);
         card().show(ui, |ui| {
-            section_title(ui, "Codex 日志限制", "仅处理 logs_*，不碰 state；必须确认");
+            section_title(
+                ui,
+                "Codex 日志屏蔽",
+                "硬屏蔽防写 · 不碰 state_* · 建议 launcher 启动",
+            );
             ui.label(
                 RichText::new(self.cfg.codex_home.display().to_string())
                     .size(12.0)
                     .color(MUTED),
             );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let st = if running {
+                    ("Codex 进程：运行中", GREEN)
+                } else {
+                    ("Codex 进程：未运行", MUTED)
+                };
+                ui.label(RichText::new(st.0).size(12.0).color(st.1));
+                ui.add_space(12.0);
+                let sh = if is_on {
+                    ("日志：已硬屏蔽", AMBER)
+                } else {
+                    ("日志：可写", GREEN)
+                };
+                ui.label(RichText::new(sh.0).size(12.0).color(sh.1));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let mut ag = auto;
+                if ui
+                    .checkbox(&mut ag, "自动守卫（退出后屏蔽；启动请用 tools/codex-acdf.ps1）")
+                    .changed()
+                {
+                    match rpc(Request::SetCodexAutoGuard { enabled: ag }) {
+                        Ok(r) if r.ok => {
+                            self.cfg.codex_auto_guard = ag;
+                            self.note = if ag {
+                                "自动守卫已开".into()
+                            } else {
+                                "自动守卫已关".into()
+                            };
+                            self.last_poll = Instant::now() - Duration::from_secs(5);
+                        }
+                        Ok(r) => self.note = r.error.unwrap_or_default(),
+                        Err(e) => self.note = e,
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            if is_on {
+                ui.label(
+                    RichText::new("已屏蔽时直接 `codex` 会起不来：用包装器或点「还原」。")
+                        .size(12.0)
+                        .color(AMBER),
+                );
+                for p in &shielded {
+                    let n = p.file_name().and_then(|x| x.to_str()).unwrap_or("?");
+                    ui.label(RichText::new(format!("  占位  {n}")).size(12.0).color(MUTED));
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "真防写=目录占位。运行中 Codex 仍会写 logs；守卫只在退出后锁盘。",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if btn(ui, "扫描").clicked() {
                     self.codex_files = codex_list_candidates(&self.cfg.codex_home);
                 }
                 ui.add_space(8.0);
-                if btn_pri(ui, "屏蔽").clicked() && !self.codex_files.is_empty() {
+                let can_shield = !self.codex_files.is_empty() && !is_on;
+                if btn_pri(ui, "屏蔽防写").clicked() && can_shield {
                     self.ask_shield = true;
                 }
                 ui.add_space(8.0);
-                if btn(ui, "还原").clicked() {
+                if btn(ui, "还原并可用").clicked() {
                     self.ask_restore = true;
                 }
             });
             ui.add_space(12.0);
-            if self.codex_files.is_empty() {
-                ui.label(RichText::new("未发现 logs_* 文件").color(MUTED));
-            } else {
+            if self.codex_files.is_empty() && !is_on {
+                ui.label(RichText::new("未发现可屏蔽的 logs_* 文件").color(MUTED));
+            } else if !self.codex_files.is_empty() {
+                ui.label(RichText::new("将处理：").size(12.0).color(MUTED));
                 for p in &self.codex_files {
                     ui.label(
                         RichText::new(
@@ -945,13 +1375,18 @@ impl App {
 
     fn modals(&mut self, ctx: &egui::Context) {
         if self.ask_shield {
-            egui::Window::new("确认屏蔽")
+            egui::Window::new("确认硬屏蔽（防写盘）")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.set_min_width(360.0);
-                    ui.label("将备份并占位 logs_* 文件？");
+                    ui.set_min_width(400.0);
+                    ui.label("备份 logs_* 后改为目录占位，彻底阻止该日志写盘。");
+                    ui.label(
+                        RichText::new("之后 Codex 通常无法启动，直到你点「还原」。")
+                            .color(AMBER),
+                    );
+                    ui.label(RichText::new("不碰 state_* / 会话数据。").size(12.0).color(MUTED));
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if btn(ui, "取消").clicked() {
@@ -959,9 +1394,11 @@ impl App {
                         }
                         if ui
                             .add_sized(
-                                [96.0, 32.0],
-                                egui::Button::new(RichText::new("确认").color(Color32::WHITE))
-                                    .fill(RED),
+                                [120.0, 32.0],
+                                egui::Button::new(
+                                    RichText::new("确认屏蔽").color(Color32::WHITE),
+                                )
+                                .fill(RED),
                             )
                             .clicked()
                         {
@@ -971,7 +1408,7 @@ impl App {
                                 &bk,
                                 &self.codex_files,
                             ) {
-                                Ok(d) => format!("已处理 {} 项", d.len()),
+                                Ok(d) => format!("已屏蔽 {} 项 · Codex 需还原后才能用", d.len()),
                                 Err(e) => format!("{e}"),
                             };
                             self.ask_shield = false;
@@ -985,16 +1422,18 @@ impl App {
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("从最新备份还原？");
+                    ui.set_min_width(360.0);
+                    ui.label("从最新备份还原 logs_*，Codex 可再次启动。");
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if btn(ui, "取消").clicked() {
                             self.ask_restore = false;
                         }
-                        if btn_pri(ui, "确认").clicked() {
+                        if btn_pri(ui, "确认还原").clicked() {
                             let bk = self.cfg.data_dir.join("codex-backup");
                             self.codex_note =
                                 match codex_restore_latest(&self.cfg.codex_home, &bk) {
-                                    Ok(m) => m,
+                                    Ok(m) => format!("{m} · 可启动 Codex"),
                                     Err(e) => format!("{e}"),
                                 };
                             self.ask_restore = false;

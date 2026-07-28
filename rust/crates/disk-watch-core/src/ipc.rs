@@ -1,6 +1,7 @@
 //! JSON line protocol on 127.0.0.1:17865 (loopback only).
 //! No kill commands.
 
+use crate::rank::RankSnapshot;
 use serde::{Deserialize, Serialize};
 
 pub const IPC_ADDR: &str = "127.0.0.1:17865";
@@ -10,6 +11,13 @@ pub const IPC_ADDR: &str = "127.0.0.1:17865";
 pub enum Request {
     Ping,
     Status,
+    Rank,
+    RankReset,
+    /// Restore logs so Codex can start (auto-guard / launcher).
+    CodexUnlock,
+    /// Hard-shield logs now (auto-guard after exit / launcher).
+    CodexLock,
+    SetCodexAutoGuard { enabled: bool },
     ReloadWhitelist,
     WhitelistList,
     WhitelistAdd { name: String },
@@ -27,6 +35,8 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<StatusSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<RankSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub whitelist: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -39,6 +49,7 @@ impl Response {
             error: None,
             pong: Some(version.into()),
             status: None,
+            rank: None,
             whitelist: None,
             message: None,
         }
@@ -49,6 +60,18 @@ impl Response {
             error: None,
             pong: None,
             status: Some(s),
+            rank: None,
+            whitelist: None,
+            message: None,
+        }
+    }
+    pub fn ok_rank(r: RankSnapshot) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            pong: None,
+            status: None,
+            rank: Some(r),
             whitelist: None,
             message: None,
         }
@@ -59,6 +82,7 @@ impl Response {
             error: None,
             pong: None,
             status: None,
+            rank: None,
             whitelist: Some(names),
             message: None,
         }
@@ -69,6 +93,7 @@ impl Response {
             error: None,
             pong: None,
             status: None,
+            rank: None,
             whitelist: None,
             message: Some(message.into()),
         }
@@ -79,6 +104,7 @@ impl Response {
             error: Some(msg.into()),
             pong: None,
             status: None,
+            rank: None,
             whitelist: None,
             message: None,
         }
@@ -101,6 +127,12 @@ pub struct StatusSnapshot {
     pub top_writers: Vec<TopProc>,
     #[serde(default)]
     pub top_readers: Vec<TopProc>,
+    #[serde(default)]
+    pub codex_auto_guard: bool,
+    #[serde(default)]
+    pub codex_running: bool,
+    #[serde(default)]
+    pub codex_shielded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -273,14 +273,19 @@ if (-not $Silent -and -not $Persist) {
     $Persist = ($answer -ne 'N' -and $answer -ne 'n')
 }
 
-# codex_notify: daemon 只提示, 从不自动 shield (默认关)
+# codex_notify: 仅 toast 提示；codex_auto_guard: 退出后硬屏蔽 + 建议用 tools/codex-acdf.ps1 启动
 if (-not $Silent) {
     Write-Host ""
-    Write-Host "是否开启 codex 日志文件检测提示? (仅通知, 不会自动屏蔽)" -ForegroundColor Yellow
+    Write-Host "是否开启 codex 日志文件检测提示? (仅通知)" -ForegroundColor Yellow
     $shield = Read-Host "  开启提示? [Y/N] (默认=N)"
     $shieldOn = ($shield -eq 'Y' -or $shield -eq 'y')
+    Write-Host ""
+    Write-Host "是否开启 Codex 自动守卫? (退出后硬屏蔽 logs；启动请用 tools\codex-acdf.ps1 先解锁)" -ForegroundColor Yellow
+    $ag = Read-Host "  开启自动守卫? [Y/N] (默认=N)"
+    $autoGuard = ($ag -eq 'Y' -or $ag -eq 'y')
 } else {
     $shieldOn = $false
+    $autoGuard = $false
 }
 
 Write-Host ""
@@ -306,10 +311,11 @@ if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Path 
 $cfgPath = Join-Path $cfgDir 'config.json'
 # Merge: do not clobber unknown keys if file exists
 $cfgObj = [ordered]@{
-    persist_stats  = [bool]$Persist
-    codex_notify   = [bool]$shieldOn
-    InstalledAt    = (Get-Date).ToString('o')
-    InstallDir     = $root
+    persist_stats     = [bool]$Persist
+    codex_notify      = [bool]$shieldOn
+    codex_auto_guard  = [bool]$autoGuard
+    InstalledAt       = (Get-Date).ToString('o')
+    InstallDir        = $root
 }
 if (Test-Path -LiteralPath $cfgPath) {
     try {
@@ -342,4 +348,7 @@ if ($gui) {
 } else {
     Write-Host "  cd rust; cargo build -p disk-watch-gui --release"
 }
+Write-Host "Codex 启动包装 (先解锁再跑, 防 hard-shield 起不来):"
+Write-Host "  pwsh -File `"$(Join-Path $root 'tools\codex-acdf.ps1')`" -- %*"
+Write-Host "  或把 tools 目录前置 PATH 后用 codex-acdf"
 Write-Host "卸载: pwsh -File `"$(Join-Path $root 'Install.ps1')`" -Uninstall"

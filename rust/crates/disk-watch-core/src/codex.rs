@@ -1,5 +1,12 @@
 //! Codex log shield — **never** call from daemon auto path.
 //! Only GUI/CLI with explicit user confirm should invoke `shield`.
+//!
+//! Hard shield (anti-write): backup logs_*, delete wal/shm, replace main
+//! logs_*.sqlite with an **empty directory**. SQLite cannot open a directory,
+//! so Codex stops writing that log DB (and typically cannot start until restore).
+//!
+//! Tradeoff is intentional: real write-block ⇒ Codex offline.
+//! Use「还原」when you need Codex again. Never touches state_*.sqlite.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,8 +24,30 @@ pub enum CodexError {
 
 /// Only tracing feedback logs. Never state_*.sqlite / history (codex needs them to boot).
 const LOG_PREFIX: &str = "logs_";
+/// Soft-shield marker from older builds (empty sqlite + mark) — still recognized for restore.
+const SHIELD_MARK: &str = ".acdf-shielded";
 
-/// List shield candidates (files only, not already directories).
+fn is_log_name(name: &str) -> bool {
+    name.starts_with(LOG_PREFIX)
+        && (name.ends_with(".sqlite")
+            || name.ends_with(".sqlite-wal")
+            || name.ends_with(".sqlite-shm"))
+}
+
+fn is_main_log_db(name: &str) -> bool {
+    name.starts_with(LOG_PREFIX)
+        && name.ends_with(".sqlite")
+        && !name.contains("-wal")
+        && !name.contains("-shm")
+}
+
+fn mark_path(sqlite_path: &Path) -> PathBuf {
+    let mut s = sqlite_path.as_os_str().to_owned();
+    s.push(SHIELD_MARK);
+    PathBuf::from(s)
+}
+
+/// Real log files that can still grow (not already dir-trapped).
 pub fn list_candidates(codex_home: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir(codex_home) else {
@@ -31,20 +60,41 @@ pub fn list_candidates(codex_home: &Path) -> Vec<PathBuf> {
             continue;
         }
         let name = e.file_name().to_string_lossy().to_string();
-        // logs_2.sqlite, logs_2.sqlite-wal, logs_2.sqlite-shm
-        if name.starts_with(LOG_PREFIX)
-            && (name.ends_with(".sqlite")
-                || name.ends_with(".sqlite-wal")
-                || name.ends_with(".sqlite-shm"))
-        {
+        if is_log_name(&name) {
             out.push(path);
         }
     }
     out
 }
 
-/// Backup log DBs then replace main .sqlite with empty directory (blocks SQLite open).
-/// Never touches state_*.sqlite. Does **not** kill processes.
+/// Active shields: directory traps (hard) and legacy soft markers.
+pub fn list_shielded(codex_home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(codex_home) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let path = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        let Ok(ft) = e.file_type() else { continue };
+        if !is_main_log_db(&name) {
+            continue;
+        }
+        if ft.is_dir() {
+            out.push(path);
+        } else if ft.is_file() && mark_path(&path).is_file() {
+            out.push(path);
+        }
+    }
+    out
+}
+
+pub fn is_shielded(codex_home: &Path) -> bool {
+    !list_shielded(codex_home).is_empty()
+}
+
+/// Hard shield: backup then directory placeholder on main logs_*.sqlite.
+/// Blocks all further writes to that log path. Codex will not start until restore.
 pub fn shield(
     codex_home: &Path,
     backup_root: &Path,
@@ -65,11 +115,9 @@ pub fn shield(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown".into());
-        // safety: never shield state or non-logs
         if name.starts_with("state_") || !name.starts_with(LOG_PREFIX) {
             continue;
         }
-        // must live under codex_home
         let canon = f.canonicalize().unwrap_or_else(|_| f.to_path_buf());
         if !canon.starts_with(&home) {
             continue;
@@ -86,18 +134,24 @@ pub fn shield(
         }
         let _ = fs::set_permissions(f, perms);
         fs::remove_file(f)?;
-        // Only main .sqlite becomes a directory trap; wal/shm just deleted after backup
-        if name.ends_with(".sqlite") && !name.contains("-wal") && !name.contains("-shm") {
+        let mark = mark_path(f);
+        if mark.is_file() {
+            let _ = fs::remove_file(&mark);
+        }
+        if is_main_log_db(&name) {
             fs::create_dir(f)?;
-            done.push(format!("{name} -> dir placeholder ({})", dest.display()));
+            done.push(format!(
+                "{name} -> 目录占位防写 (备份 {})",
+                dest.display()
+            ));
         } else {
-            done.push(format!("{name} removed after backup ({})", dest.display()));
+            done.push(format!("{name} 已备份并删除 ({})", dest.display()));
         }
     }
     Ok(done)
 }
 
-/// Restore latest backup folder over placeholders.
+/// Restore latest backup over hard/soft placeholders.
 pub fn restore_latest(codex_home: &Path, backup_root: &Path) -> Result<String, CodexError> {
     if !backup_root.is_dir() {
         return Err(CodexError::Msg("no backup dir".into()));
@@ -118,7 +172,6 @@ pub fn restore_latest(codex_home: &Path, backup_root: &Path) -> Result<String, C
         }
         let name = e.file_name();
         let name_s = name.to_string_lossy();
-        // only restore log DBs
         if !name_s.starts_with(LOG_PREFIX) {
             continue;
         }
@@ -130,7 +183,56 @@ pub fn restore_latest(codex_home: &Path, backup_root: &Path) -> Result<String, C
                 fs::remove_file(&dst)?;
             }
         }
+        let mark = mark_path(&dst);
+        if mark.is_file() {
+            let _ = fs::remove_file(&mark);
+        }
         fs::copy(&src, &dst)?;
     }
+    if let Ok(rd) = fs::read_dir(codex_home) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.ends_with(SHIELD_MARK) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
     Ok(format!("restored from {}", latest.display()))
+}
+
+/// True if a Codex CLI process appears to be running (node …/@openai/codex… or codex.exe).
+pub fn process_running() -> bool {
+    use sysinfo::{ProcessesToUpdate, System};
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    for (_pid, p) in sys.processes() {
+        let name = p.name().to_string_lossy().to_lowercase();
+        if name == "codex" || name == "codex.exe" {
+            return true;
+        }
+        // npm/cli: node.exe with codex.js / @openai/codex on cmdline
+        if name == "node" || name == "node.exe" {
+            let cmd = p
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if cmd.contains("@openai/codex")
+                || cmd.contains("codex\\bin\\codex")
+                || cmd.contains("codex/bin/codex")
+                || cmd.contains("codex.js")
+                || (cmd.contains("codex") && cmd.contains("node_modules"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Shield every current log candidate under codex_home (used by auto-guard / CLI).
+pub fn shield_all(codex_home: &Path, backup_root: &Path) -> Result<Vec<String>, CodexError> {
+    let files = list_candidates(codex_home);
+    shield(codex_home, backup_root, &files)
 }

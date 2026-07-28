@@ -1,0 +1,212 @@
+//! Persistent process disk R/W totals (∫ rate · dt). Lightweight JSON.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const MAX_PROCS: usize = 40;
+const SAVE_EVERY_SECS: u64 = 20;
+/// v1 = raw Process IO ∫ (sums ≫ disk). v2 = physical-disk attribution.
+const SCHEMA: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RankSnapshot {
+    pub disk_w_mb: f64,
+    pub disk_r_mb: f64,
+    pub procs_w: Vec<RankEntry>,
+    pub procs_r: Vec<RankEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RankEntry {
+    pub name: String,
+    pub mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct RankFile {
+    #[serde(default)]
+    schema: u32,
+    disk_w_mb: f64,
+    disk_r_mb: f64,
+    procs_w: HashMap<String, f64>,
+    procs_r: HashMap<String, f64>,
+    updated: Option<String>,
+}
+
+pub struct RankStore {
+    path: PathBuf,
+    data: RankFile,
+    last_t: Option<f64>,
+    dirty: bool,
+    last_save: Instant,
+}
+
+impl RankStore {
+    pub fn path_for(data_dir: &Path) -> PathBuf {
+        data_dir.join("rank.json")
+    }
+
+    pub fn load(data_dir: &Path) -> Self {
+        let path = Self::path_for(data_dir);
+        let mut data: RankFile = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // Drop pre-attribution totals — they cannot be repaired in place.
+        let mut dirty = false;
+        if data.schema != SCHEMA {
+            data = RankFile {
+                schema: SCHEMA,
+                ..Default::default()
+            };
+            dirty = true;
+        }
+        let mut s = Self {
+            path,
+            data,
+            last_t: None,
+            dirty,
+            last_save: Instant::now(),
+        };
+        if dirty {
+            let _ = s.save();
+        }
+        s
+    }
+
+    pub fn snapshot(&self) -> RankSnapshot {
+        RankSnapshot {
+            disk_w_mb: self.data.disk_w_mb,
+            disk_r_mb: self.data.disk_r_mb,
+            procs_w: top_map(&self.data.procs_w, MAX_PROCS),
+            procs_r: top_map(&self.data.procs_r, MAX_PROCS),
+        }
+    }
+
+    /// Integrate one sample. `t_unix` wall clock seconds; rates in MB/s.
+    ///
+    /// Disk totals use PhysicalDisk. Process rows are **not** raw Process IO
+    /// (that includes network/pipe and sums ≫ disk). Instead each tick we
+    /// attribute `disk_* * dt` to current top processes **in proportion to
+    /// their IO rates**, so Σ process ≈ disk (gap = idle / not-in-top).
+    pub fn on_sample(
+        &mut self,
+        t_unix: f64,
+        disk_w_mb_s: f64,
+        disk_r_mb_s: f64,
+        writers: &[(String, f64)],
+        readers: &[(String, f64)],
+    ) {
+        let dt = self
+            .last_t
+            .map(|prev| (t_unix - prev).clamp(0.0, 3.0))
+            .unwrap_or(1.0);
+        self.last_t = Some(t_unix);
+        if dt <= 0.0 {
+            return;
+        }
+
+        let disk_w = disk_w_mb_s.max(0.0) * dt;
+        let disk_r = disk_r_mb_s.max(0.0) * dt;
+        self.data.disk_w_mb += disk_w;
+        self.data.disk_r_mb += disk_r;
+        attribute_disk(&mut self.data.procs_w, writers, disk_w);
+        attribute_disk(&mut self.data.procs_r, readers, disk_r);
+        self.dirty = true;
+        self.trim_maps();
+        if self.last_save.elapsed().as_secs() >= SAVE_EVERY_SECS {
+            let _ = self.save();
+        }
+    }
+
+    pub fn reset(&mut self) -> std::io::Result<()> {
+        self.data = RankFile {
+            schema: SCHEMA,
+            ..Default::default()
+        };
+        self.last_t = None;
+        self.dirty = true;
+        self.save()
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        self.data.schema = SCHEMA;
+        self.data.updated = Some(chrono::Local::now().to_rfc3339());
+        let raw = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        // Atomic-ish replace so a crash mid-write doesn't leave half JSON
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, raw)?;
+        fs::rename(&tmp, &self.path).or_else(|_| {
+            fs::copy(&tmp, &self.path)?;
+            fs::remove_file(&tmp)
+        })?;
+        self.dirty = false;
+        self.last_save = Instant::now();
+        Ok(())
+    }
+
+    pub fn flush_if_dirty(&mut self) {
+        if self.dirty {
+            let _ = self.save();
+        }
+    }
+
+    fn trim_maps(&mut self) {
+        trim_map(&mut self.data.procs_w, MAX_PROCS * 2);
+        trim_map(&mut self.data.procs_r, MAX_PROCS * 2);
+    }
+}
+
+/// Split `disk_mb` across named rates (only positive). No-op if rates empty / disk 0.
+fn attribute_disk(map: &mut HashMap<String, f64>, rates: &[(String, f64)], disk_mb: f64) {
+    if disk_mb <= 0.0 {
+        return;
+    }
+    let mut weight = 0.0_f64;
+    for (name, r) in rates {
+        if !name.is_empty() && *r > 0.0 {
+            weight += *r;
+        }
+    }
+    if weight <= 0.0 {
+        return;
+    }
+    for (name, r) in rates {
+        if name.is_empty() || *r <= 0.0 {
+            continue;
+        }
+        *map.entry(name.clone()).or_insert(0.0) += disk_mb * (*r / weight);
+    }
+}
+
+fn top_map(m: &HashMap<String, f64>, n: usize) -> Vec<RankEntry> {
+    let mut v: Vec<_> = m
+        .iter()
+        .map(|(name, mb)| RankEntry {
+            name: name.clone(),
+            mb: *mb,
+        })
+        .collect();
+    v.sort_by(|a, b| b.mb.partial_cmp(&a.mb).unwrap_or(std::cmp::Ordering::Equal));
+    v.truncate(n);
+    v
+}
+
+fn trim_map(m: &mut HashMap<String, f64>, keep: usize) {
+    if m.len() <= keep {
+        return;
+    }
+    let mut v: Vec<_> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    m.clear();
+    for (k, val) in v.into_iter().take(keep) {
+        m.insert(k, val);
+    }
+}

@@ -10,13 +10,20 @@ mod alert;
 mod codex;
 mod config;
 mod ipc;
+mod rank;
 mod sample;
 mod whitelist;
 
 pub use alert::{AlertKind, AlertState, TickOutcome};
-pub use codex::{list_candidates as codex_list_candidates, restore_latest as codex_restore_latest, shield as codex_shield, CodexError};
+pub use codex::{
+    is_shielded as codex_is_shielded, list_candidates as codex_list_candidates,
+    list_shielded as codex_list_shielded, process_running as codex_process_running,
+    restore_latest as codex_restore_latest, shield as codex_shield,
+    shield_all as codex_shield_all, CodexError,
+};
 pub use config::{Config, ConfigError};
 pub use ipc::{Request, Response, StatusSnapshot, TopProc, IPC_ADDR};
+pub use rank::{RankEntry, RankSnapshot, RankStore};
 pub use sample::{DiskSnapshot, ProcessIo, Sampler, SamplerError};
 pub use whitelist::Whitelist;
 

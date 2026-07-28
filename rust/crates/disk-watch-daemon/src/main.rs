@@ -3,8 +3,9 @@
 
 use anyhow::{Context, Result};
 use disk_watch_core::{
-    AlertKind, AlertState, Config, Request, Response, Sampler, StatusSnapshot, TopProc, Whitelist,
-    IPC_ADDR, MUTEX_NAME,
+    codex_is_shielded, codex_list_candidates, codex_process_running, codex_restore_latest,
+    codex_shield, AlertKind, AlertState, Config, RankStore, Request, Response, Sampler,
+    StatusSnapshot, TopProc, Whitelist, IPC_ADDR, MUTEX_NAME,
 };
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -24,6 +25,7 @@ struct Shared {
     started: Instant,
     /// Calendar day (local) for alert_*_today roll
     alert_day: chrono::NaiveDate,
+    rank: RankStore,
 }
 
 const IPC_MAX_LINE: usize = 64 * 1024;
@@ -105,8 +107,49 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             g.status.uptime_sec = g.started.elapsed().as_secs();
             g.status.persist_stats = g.cfg.persist_stats;
             g.status.codex_notify = g.cfg.codex_notify;
+            g.status.codex_auto_guard = g.cfg.codex_auto_guard;
+            g.status.codex_running = codex_process_running();
+            g.status.codex_shielded = codex_is_shielded(&g.cfg.codex_home);
             g.status.whitelist = g.wl.list();
             Response::ok_status(g.status.clone())
+        }
+        Request::Rank => Response::ok_rank(g.rank.snapshot()),
+        Request::RankReset => match g.rank.reset() {
+            Ok(()) => Response::ok_msg("rank cleared"),
+            Err(e) => Response::err(e.to_string()),
+        },
+        Request::CodexUnlock => {
+            let home = g.cfg.codex_home.clone();
+            let bk = g.cfg.data_dir.join("codex-backup");
+            drop(g);
+            match codex_restore_latest(&home, &bk) {
+                Ok(m) => Response::ok_msg(m),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::CodexLock => {
+            let home = g.cfg.codex_home.clone();
+            let bk = g.cfg.data_dir.join("codex-backup");
+            let files = codex_list_candidates(&home);
+            drop(g);
+            if files.is_empty() {
+                return Response::ok_msg("already locked or no logs");
+            }
+            match codex_shield(&home, &bk, &files) {
+                Ok(d) => Response::ok_msg(format!("locked {} items", d.len())),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::SetCodexAutoGuard { enabled } => {
+            g.cfg.codex_auto_guard = enabled;
+            match g.cfg.save() {
+                Ok(()) => Response::ok_msg(if enabled {
+                    "codex_auto_guard on"
+                } else {
+                    "codex_auto_guard off"
+                }),
+                Err(e) => Response::err(e.to_string()),
+            }
         }
         Request::ReloadWhitelist => {
             let path = g.cfg.whitelist_path();
@@ -254,6 +297,7 @@ fn main() -> Result<()> {
         ),
     );
 
+    let rank = RankStore::load(&cfg.data_dir);
     let shared = Arc::new(Mutex::new(Shared {
         wl: Whitelist::load(&cfg.whitelist_path()),
         status: StatusSnapshot {
@@ -265,6 +309,7 @@ fn main() -> Result<()> {
         cfg,
         started: Instant::now(),
         alert_day: chrono::Local::now().date_naive(),
+        rank,
     }));
 
     spawn_ipc(Arc::clone(&shared))?;
@@ -274,6 +319,9 @@ fn main() -> Result<()> {
     let mut last_wl = Instant::now();
     let mut last_codex = Instant::now();
     let mut last_codex_names: Vec<String> = Vec::new();
+    let mut last_codex_alive = codex_process_running();
+    let mut codex_gone_since: Option<Instant> = None;
+    let mut last_guard_tick = Instant::now() - Duration::from_secs(10);
 
     info!("sampling loop");
     loop {
@@ -282,7 +330,7 @@ fn main() -> Result<()> {
                 Ok(g) => g,
                 Err(e) => e.into_inner(),
             };
-            Duration::from_secs(g.cfg.sample_interval_sec.max(1) as u64)
+            Duration::from_millis(g.cfg.sample_period_ms())
         };
 
         {
@@ -335,6 +383,28 @@ fn main() -> Result<()> {
                             read_mb_s: p.read_bps / (1024.0 * 1024.0),
                         })
                         .collect();
+                    // Persist cumulative R/W rank (daemon lifetime + disk)
+                    let t_unix = snap.ts.timestamp() as f64
+                        + f64::from(snap.ts.timestamp_subsec_millis()) / 1000.0;
+                    let writers: Vec<(String, f64)> = g
+                        .status
+                        .top_writers
+                        .iter()
+                        .map(|p| (p.name.clone(), p.write_mb_s))
+                        .collect();
+                    let readers: Vec<(String, f64)> = g
+                        .status
+                        .top_readers
+                        .iter()
+                        .map(|p| (p.name.clone(), p.read_mb_s))
+                        .collect();
+                    g.rank.on_sample(
+                        t_unix,
+                        snap.write_bps / (1024.0 * 1024.0),
+                        snap.read_bps / (1024.0 * 1024.0),
+                        &writers,
+                        &readers,
+                    );
                 }
 
                 // Roll "today" counters at local midnight
@@ -467,18 +537,81 @@ fn main() -> Result<()> {
         {
             let g = shared.lock().unwrap();
             let notify = g.cfg.codex_notify;
+            let auto_guard = g.cfg.codex_auto_guard;
+            let grace = g.cfg.codex_guard_grace_sec.max(2) as u64;
             let period = g.cfg.codex_scan_period_sec as u64;
             let home = g.cfg.codex_home.clone();
+            let bk = g.cfg.data_dir.join("codex-backup");
             drop(g);
+
+            // Auto guard: process up → unlock; process down (grace) → hard lock
+            if auto_guard && last_guard_tick.elapsed() >= Duration::from_millis(800) {
+                last_guard_tick = Instant::now();
+                let alive = codex_process_running();
+                if alive && !last_codex_alive {
+                    codex_gone_since = None;
+                    if codex_is_shielded(&home) {
+                        match codex_restore_latest(&home, &bk) {
+                            Ok(m) => {
+                                append_log(&log_path, "codex", &format!("auto unlock: {m}"));
+                                info!("codex auto unlock");
+                            }
+                            Err(e) => {
+                                append_log(&log_path, "ERR", &format!("auto unlock: {e}"));
+                            }
+                        }
+                    }
+                } else if !alive && last_codex_alive {
+                    codex_gone_since = Some(Instant::now());
+                } else if !alive {
+                    if let Some(t0) = codex_gone_since {
+                        if t0.elapsed() >= Duration::from_secs(grace) {
+                            let files = codex_list_candidates(&home);
+                            if !files.is_empty() {
+                                match codex_shield(&home, &bk, &files) {
+                                    Ok(d) => {
+                                        append_log(
+                                            &log_path,
+                                            "codex",
+                                            &format!("auto lock after exit: {} items", d.len()),
+                                        );
+                                        info!("codex auto lock");
+                                        try_toast(
+                                            "Codex 日志已屏蔽",
+                                            "进程已退出，logs_* 目录占位防写",
+                                            &[],
+                                            &[],
+                                        );
+                                    }
+                                    Err(e) => {
+                                        append_log(&log_path, "ERR", &format!("auto lock: {e}"));
+                                    }
+                                }
+                            }
+                            codex_gone_since = None;
+                        }
+                    } else if !codex_is_shielded(&home) && !codex_list_candidates(&home).is_empty()
+                    {
+                        // Idle with real logs: optional arm after boot (only if never saw codex this run)
+                        // Skip aggressive lock on first boot — wait until codex ran once.
+                    }
+                }
+                if alive {
+                    codex_gone_since = None;
+                }
+                last_codex_alive = alive;
+            }
+
             if notify && last_codex.elapsed() >= Duration::from_secs(period.max(30)) {
                 last_codex = Instant::now();
                 let found = scan_codex_logs(&home);
                 if !found.is_empty() && found != last_codex_names {
                     last_codex_names = found.clone();
-                    let msg = format!(
-                        "检测到: {} — 请在 GUI 确认后屏蔽",
-                        found.join(", ")
-                    );
+                    let msg = if auto_guard {
+                        format!("检测到: {} — 自动守卫已开，退出后会屏蔽", found.join(", "))
+                    } else {
+                        format!("检测到: {} — 请在 GUI 确认后屏蔽", found.join(", "))
+                    };
                     append_log(&log_path, "codex", &msg);
                     try_toast("codex 写盘文件", &msg, &[], &[]);
                 }
