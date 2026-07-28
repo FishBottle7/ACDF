@@ -15,6 +15,7 @@ directories = { workspace = true }
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 
 [target.'cfg(windows)'.dependencies]
+ferrisetw = "1.2"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Performance",

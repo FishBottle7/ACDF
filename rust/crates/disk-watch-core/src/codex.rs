@@ -93,6 +93,43 @@ pub fn is_shielded(codex_home: &Path) -> bool {
     !list_shielded(codex_home).is_empty()
 }
 
+/// Marker from tools/codex-logs-ram.ps1 — hard shield must not clobber RAM/store symlinks.
+pub fn is_logs_ram_mode(codex_home: &Path) -> bool {
+    codex_home.join(".acdf-logs-on-ram").is_file()
+}
+
+/// True if any main logs_*.sqlite is a reparse point (symlink/junction to RAM store).
+pub fn has_logs_reparse(codex_home: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(codex_home) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !is_main_log_db(&name) {
+            continue;
+        }
+        if e.file_type().map(|t| t.is_symlink()).unwrap_or(false) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if let Ok(meta) = e.metadata() {
+                const REPARSE: u32 = 0x400;
+                if meta.file_attributes() & REPARSE != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Hard-shield is unsafe while logs live on RAM/store links.
+pub fn should_skip_hard_shield(codex_home: &Path) -> bool {
+    is_logs_ram_mode(codex_home) || has_logs_reparse(codex_home)
+}
+
 /// Hard shield: backup then directory placeholder on main logs_*.sqlite.
 /// Blocks all further writes to that log path. Codex will not start until restore.
 pub fn shield(

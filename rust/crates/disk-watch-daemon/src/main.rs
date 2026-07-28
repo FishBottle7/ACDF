@@ -4,12 +4,14 @@
 use anyhow::{Context, Result};
 use disk_watch_core::{
     codex_is_shielded, codex_list_candidates, codex_process_running, codex_restore_latest,
-    codex_shield, AlertKind, AlertState, Config, RankStore, Request, Response, Sampler,
-    StatusSnapshot, TopProc, Whitelist, IPC_ADDR, MUTEX_NAME,
+    codex_should_skip_hard_shield,
+    codex_shield, AlertKind, AlertState, Config, EtwDiskProbe, RankStore, Request, Response,
+    Sampler, StatusSnapshot, TopProc, Whitelist, IPC_ADDR, MUTEX_NAME,
 };
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -95,6 +97,111 @@ fn acquire_mutex() -> Result<windows::Win32::Foundation::HANDLE> {
     }
 }
 
+fn find_deploy_script() -> Option<std::path::PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            cands.push(d.join("deploy-codex-protect.ps1"));
+            cands.push(d.join("tools").join("deploy-codex-protect.ps1"));
+            cands.push(d.join("..").join("tools").join("deploy-codex-protect.ps1"));
+            cands.push(
+                d.join("..")
+                    .join("..")
+                    .join("..")
+                    .join("tools")
+                    .join("deploy-codex-protect.ps1"),
+            );
+        }
+    }
+    // dev tree: crates/disk-watch-daemon -> rust -> DiskWatch
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    cands.push(
+        manifest
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("tools")
+            .join("deploy-codex-protect.ps1"),
+    );
+    cands.push(
+        manifest
+            .join("..")
+            .join("..")
+            .join("tools")
+            .join("deploy-codex-protect.ps1"),
+    );
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        cands.push(
+            PathBuf::from(local)
+                .join("ACDF")
+                .join("tools")
+                .join("deploy-codex-protect.ps1"),
+        );
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
+    let script = find_deploy_script().ok_or_else(|| {
+        "deploy-codex-protect.ps1 not found (build from DiskWatch tree or copy tools/)".to_string()
+    })?;
+    let pwsh = which_pwsh();
+    let mut cmd = std::process::Command::new(&pwsh);
+    cmd.arg("-NoProfile")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script);
+    if undo {
+        cmd.arg("-Undo");
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("spawn pwsh: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let tail = format!("{stdout}\n{stderr}");
+    let brief: String = tail
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if out.status.success() {
+        Ok(if brief.is_empty() {
+            if undo {
+                "protect undone".into()
+            } else {
+                "protect deployed".into()
+            }
+        } else {
+            brief.chars().take(500).collect()
+        })
+    } else {
+        Err(format!(
+            "deploy failed ({}): {}",
+            out.status,
+            brief.chars().take(400).collect::<String>()
+        ))
+    }
+}
+
+fn which_pwsh() -> String {
+    for c in [
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
+    ] {
+        if std::path::Path::new(c).is_file() {
+            return c.to_string();
+        }
+    }
+    "pwsh.exe".into()
+}
+
 fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
     let mut g = match shared.lock() {
         Ok(g) => g,
@@ -108,8 +215,11 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             g.status.persist_stats = g.cfg.persist_stats;
             g.status.codex_notify = g.cfg.codex_notify;
             g.status.codex_auto_guard = g.cfg.codex_auto_guard;
+            g.status.codex_logs_ram =
+                g.cfg.codex_logs_ram || codex_should_skip_hard_shield(&g.cfg.codex_home);
             g.status.codex_running = codex_process_running();
             g.status.codex_shielded = codex_is_shielded(&g.cfg.codex_home);
+            g.status.etw_disk = g.cfg.etw_disk;
             g.status.whitelist = g.wl.list();
             Response::ok_status(g.status.clone())
         }
@@ -129,6 +239,9 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
         }
         Request::CodexLock => {
             let home = g.cfg.codex_home.clone();
+            if codex_should_skip_hard_shield(&home) {
+                return Response::ok_msg("skip lock: logs on RAM/store (codex_logs_ram)");
+            }
             let bk = g.cfg.data_dir.join("codex-backup");
             let files = codex_list_candidates(&home);
             drop(g);
@@ -149,6 +262,54 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
                     "codex_auto_guard off"
                 }),
                 Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::GetConfig => Response::ok_config(g.cfg.clone()),
+        Request::SaveConfig { mut config } => {
+            // Keep runtime data_dir unless user explicitly changed it to non-empty
+            if config.data_dir.as_os_str().is_empty() {
+                config.data_dir = g.cfg.data_dir.clone();
+            }
+            // Clamp sample period
+            config.sample_interval_ms = config.sample_interval_ms.clamp(200, 10_000);
+            let etw_changed = config.etw_disk != g.cfg.etw_disk;
+            match config.save() {
+                Ok(()) => {
+                    g.cfg = config;
+                    g.status.persist_stats = g.cfg.persist_stats;
+                    g.status.codex_notify = g.cfg.codex_notify;
+                    g.status.codex_auto_guard = g.cfg.codex_auto_guard;
+                    g.status.codex_logs_ram = g.cfg.codex_logs_ram;
+                    g.status.etw_disk = g.cfg.etw_disk;
+                    let extra = if etw_changed {
+                        " · ETW 开关已写入，需重启 daemon 生效"
+                    } else {
+                        ""
+                    };
+                    Response::ok_msg(format!("settings saved{extra}"))
+                }
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
+        Request::DeployCodexProtect { undo } => {
+            drop(g);
+            match run_deploy_codex_protect(undo) {
+                Ok(msg) => {
+                    // reload flags from config/marker
+                    if let Ok(mut gg) = shared.lock() {
+                        if let Ok(c) = Config::load() {
+                            gg.cfg = c;
+                        }
+                        gg.cfg.codex_logs_ram = if undo {
+                            codex_should_skip_hard_shield(&gg.cfg.codex_home)
+                        } else {
+                            true
+                        };
+                        let _ = gg.cfg.save();
+                    }
+                    Response::ok_msg(msg)
+                }
+                Err(e) => Response::err(e),
             }
         }
         Request::ReloadWhitelist => {
@@ -292,10 +453,26 @@ fn main() -> Result<()> {
         &log_path,
         "main",
         &format!(
-            "ACDF daemon started persist={} codex_notify={} ipc={}",
-            cfg.persist_stats, cfg.codex_notify, IPC_ADDR
+            "ACDF daemon started persist={} codex_notify={} etw_disk={} ipc={}",
+            cfg.persist_stats, cfg.codex_notify, cfg.etw_disk, IPC_ADDR
         ),
     );
+
+    // Experimental ETW DiskIO (opt-in). Fail soft → stay on PDH.
+    let mut etw: Option<EtwDiskProbe> = None;
+    if cfg.etw_disk {
+        match EtwDiskProbe::start() {
+            Ok(p) => {
+                info!("ETW disk probe started (experimental)");
+                append_log(&log_path, "etw", "DiskIO session started");
+                etw = Some(p);
+            }
+            Err(e) => {
+                warn!("ETW disk probe failed: {e}");
+                append_log(&log_path, "etw", &format!("start failed: {e}"));
+            }
+        }
+    }
 
     let rank = RankStore::load(&cfg.data_dir);
     let shared = Arc::new(Mutex::new(Shared {
@@ -304,6 +481,9 @@ fn main() -> Result<()> {
             running: true,
             persist_stats: cfg.persist_stats,
             codex_notify: cfg.codex_notify,
+            etw_disk: cfg.etw_disk,
+            etw_active: etw.as_ref().map(|e| e.is_alive()).unwrap_or(false),
+            etw_error: etw.as_ref().and_then(|e| e.error()),
             ..Default::default()
         },
         cfg,
@@ -383,28 +563,56 @@ fn main() -> Result<()> {
                             read_mb_s: p.read_bps / (1024.0 * 1024.0),
                         })
                         .collect();
-                    // Persist cumulative R/W rank (daemon lifetime + disk)
                     let t_unix = snap.ts.timestamp() as f64
                         + f64::from(snap.ts.timestamp_subsec_millis()) / 1000.0;
-                    let writers: Vec<(String, f64)> = g
-                        .status
-                        .top_writers
-                        .iter()
-                        .map(|p| (p.name.clone(), p.write_mb_s))
-                        .collect();
-                    let readers: Vec<(String, f64)> = g
-                        .status
-                        .top_readers
-                        .iter()
-                        .map(|p| (p.name.clone(), p.read_mb_s))
-                        .collect();
-                    g.rank.on_sample(
-                        t_unix,
-                        snap.write_bps / (1024.0 * 1024.0),
-                        snap.read_bps / (1024.0 * 1024.0),
-                        &writers,
-                        &readers,
-                    );
+
+                    // Rank: prefer ETW byte deltas when session alive; else PDH rate×dt
+                    let used_etw = if let Some(probe) = etw.as_ref() {
+                        if probe.is_alive() {
+                            let d = probe.take_delta();
+                            g.status.etw_active = true;
+                            g.status.etw_events = probe.events_total();
+                            g.status.etw_error = None;
+                            if d.events > 0 || d.write_bytes > 0 || d.read_bytes > 0 {
+                                g.rank.on_etw_bytes(
+                                    t_unix,
+                                    d.write_bytes,
+                                    d.read_bytes,
+                                    &d.writers,
+                                    &d.readers,
+                                );
+                            }
+                            true
+                        } else {
+                            g.status.etw_active = false;
+                            g.status.etw_error = probe.error();
+                            false
+                        }
+                    } else {
+                        g.status.etw_active = false;
+                        false
+                    };
+                    if !used_etw {
+                        let writers: Vec<(String, f64)> = g
+                            .status
+                            .top_writers
+                            .iter()
+                            .map(|p| (p.name.clone(), p.write_mb_s))
+                            .collect();
+                        let readers: Vec<(String, f64)> = g
+                            .status
+                            .top_readers
+                            .iter()
+                            .map(|p| (p.name.clone(), p.read_mb_s))
+                            .collect();
+                        g.rank.on_sample(
+                            t_unix,
+                            snap.write_bps / (1024.0 * 1024.0),
+                            snap.read_bps / (1024.0 * 1024.0),
+                            &writers,
+                            &readers,
+                        );
+                    }
                 }
 
                 // Roll "today" counters at local midnight
@@ -542,9 +750,11 @@ fn main() -> Result<()> {
             let period = g.cfg.codex_scan_period_sec as u64;
             let home = g.cfg.codex_home.clone();
             let bk = g.cfg.data_dir.join("codex-backup");
+            let skip_hard = g.cfg.codex_logs_ram || codex_should_skip_hard_shield(&home);
             drop(g);
 
             // Auto guard: process up → unlock; process down (grace) → hard lock
+            // When logs RAM/store mode is on, never hard-shield (would break symlinks).
             if auto_guard && last_guard_tick.elapsed() >= Duration::from_millis(800) {
                 last_guard_tick = Instant::now();
                 let alive = codex_process_running();
@@ -566,25 +776,37 @@ fn main() -> Result<()> {
                 } else if !alive {
                     if let Some(t0) = codex_gone_since {
                         if t0.elapsed() >= Duration::from_secs(grace) {
-                            let files = codex_list_candidates(&home);
-                            if !files.is_empty() {
-                                match codex_shield(&home, &bk, &files) {
-                                    Ok(d) => {
-                                        append_log(
-                                            &log_path,
-                                            "codex",
-                                            &format!("auto lock after exit: {} items", d.len()),
-                                        );
-                                        info!("codex auto lock");
-                                        try_toast(
-                                            "Codex 日志已屏蔽",
-                                            "进程已退出，logs_* 目录占位防写",
-                                            &[],
-                                            &[],
-                                        );
-                                    }
-                                    Err(e) => {
-                                        append_log(&log_path, "ERR", &format!("auto lock: {e}"));
+                            if skip_hard {
+                                append_log(
+                                    &log_path,
+                                    "codex",
+                                    "auto lock skipped (logs RAM/store mode)",
+                                );
+                            } else {
+                                let files = codex_list_candidates(&home);
+                                if !files.is_empty() {
+                                    match codex_shield(&home, &bk, &files) {
+                                        Ok(d) => {
+                                            append_log(
+                                                &log_path,
+                                                "codex",
+                                                &format!("auto lock after exit: {} items", d.len()),
+                                            );
+                                            info!("codex auto lock");
+                                            try_toast(
+                                                "Codex 日志已屏蔽",
+                                                "进程已退出，logs_* 目录占位防写",
+                                                &[],
+                                                &[],
+                                            );
+                                        }
+                                        Err(e) => {
+                                            append_log(
+                                                &log_path,
+                                                "ERR",
+                                                &format!("auto lock: {e}"),
+                                            );
+                                        }
                                     }
                                 }
                             }

@@ -1,6 +1,7 @@
 //! JSON line protocol on 127.0.0.1:17865 (loopback only).
 //! No kill commands.
 
+use crate::config::Config;
 use crate::rank::RankSnapshot;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,11 @@ pub enum Request {
     /// Hard-shield logs now (auto-guard after exit / launcher).
     CodexLock,
     SetCodexAutoGuard { enabled: bool },
+    /// GUI one-click: run tools/deploy-codex-protect.ps1 (logs RAM + PATH shim).
+    DeployCodexProtect { undo: bool },
+    GetConfig,
+    /// Persist settings; daemon hot-reloads most fields (ETW needs process restart).
+    SaveConfig { config: Config },
     ReloadWhitelist,
     WhitelistList,
     WhitelistAdd { name: String },
@@ -37,65 +43,60 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank: Option<RankSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<Config>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub whitelist: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
 
 impl Response {
-    pub fn ok_pong(version: impl Into<String>) -> Self {
+    fn base() -> Self {
         Self {
             ok: true,
             error: None,
-            pong: Some(version.into()),
+            pong: None,
             status: None,
             rank: None,
+            config: None,
             whitelist: None,
             message: None,
+        }
+    }
+    pub fn ok_pong(version: impl Into<String>) -> Self {
+        Self {
+            pong: Some(version.into()),
+            ..Self::base()
         }
     }
     pub fn ok_status(s: StatusSnapshot) -> Self {
         Self {
-            ok: true,
-            error: None,
-            pong: None,
             status: Some(s),
-            rank: None,
-            whitelist: None,
-            message: None,
+            ..Self::base()
         }
     }
     pub fn ok_rank(r: RankSnapshot) -> Self {
         Self {
-            ok: true,
-            error: None,
-            pong: None,
-            status: None,
             rank: Some(r),
-            whitelist: None,
-            message: None,
+            ..Self::base()
+        }
+    }
+    pub fn ok_config(c: Config) -> Self {
+        Self {
+            config: Some(c),
+            ..Self::base()
         }
     }
     pub fn ok_whitelist(names: Vec<String>) -> Self {
         Self {
-            ok: true,
-            error: None,
-            pong: None,
-            status: None,
-            rank: None,
             whitelist: Some(names),
-            message: None,
+            ..Self::base()
         }
     }
     pub fn ok_msg(message: impl Into<String>) -> Self {
         Self {
-            ok: true,
-            error: None,
-            pong: None,
-            status: None,
-            rank: None,
-            whitelist: None,
             message: Some(message.into()),
+            ..Self::base()
         }
     }
     pub fn err(msg: impl Into<String>) -> Self {
@@ -105,6 +106,7 @@ impl Response {
             pong: None,
             status: None,
             rank: None,
+            config: None,
             whitelist: None,
             message: None,
         }
@@ -130,9 +132,21 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub codex_auto_guard: bool,
     #[serde(default)]
+    pub codex_logs_ram: bool,
+    #[serde(default)]
     pub codex_running: bool,
     #[serde(default)]
     pub codex_shielded: bool,
+    /// Experimental ETW disk probe enabled in config.
+    #[serde(default)]
+    pub etw_disk: bool,
+    /// ETW session actually running.
+    #[serde(default)]
+    pub etw_active: bool,
+    #[serde(default)]
+    pub etw_events: u64,
+    #[serde(default)]
+    pub etw_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

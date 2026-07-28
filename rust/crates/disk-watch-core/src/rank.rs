@@ -86,12 +86,7 @@ impl RankStore {
         }
     }
 
-    /// Integrate one sample. `t_unix` wall clock seconds; rates in MB/s.
-    ///
-    /// Disk totals use PhysicalDisk. Process rows are **not** raw Process IO
-    /// (that includes network/pipe and sums ≫ disk). Instead each tick we
-    /// attribute `disk_* * dt` to current top processes **in proportion to
-    /// their IO rates**, so Σ process ≈ disk (gap = idle / not-in-top).
+    /// PDH path: rates (MB/s) × dt, attribute disk share by process rate weights.
     pub fn on_sample(
         &mut self,
         t_unix: f64,
@@ -115,6 +110,41 @@ impl RankStore {
         self.data.disk_r_mb += disk_r;
         attribute_disk(&mut self.data.procs_w, writers, disk_w);
         attribute_disk(&mut self.data.procs_r, readers, disk_r);
+        self.mark_dirty_maybe_save();
+    }
+
+    /// ETW path: absolute bytes since last sample (already complete-IO totals).
+    pub fn on_etw_bytes(
+        &mut self,
+        t_unix: f64,
+        write_bytes: u64,
+        read_bytes: u64,
+        writers: &[(String, u64)],
+        readers: &[(String, u64)],
+    ) {
+        self.last_t = Some(t_unix);
+        let w_mb = write_bytes as f64 / (1024.0 * 1024.0);
+        let r_mb = read_bytes as f64 / (1024.0 * 1024.0);
+        self.data.disk_w_mb += w_mb;
+        self.data.disk_r_mb += r_mb;
+        for (name, b) in writers {
+            if name.is_empty() || *b == 0 {
+                continue;
+            }
+            *self.data.procs_w.entry(name.clone()).or_insert(0.0) +=
+                *b as f64 / (1024.0 * 1024.0);
+        }
+        for (name, b) in readers {
+            if name.is_empty() || *b == 0 {
+                continue;
+            }
+            *self.data.procs_r.entry(name.clone()).or_insert(0.0) +=
+                *b as f64 / (1024.0 * 1024.0);
+        }
+        self.mark_dirty_maybe_save();
+    }
+
+    fn mark_dirty_maybe_save(&mut self) {
         self.dirty = true;
         self.trim_maps();
         if self.last_save.elapsed().as_secs() >= SAVE_EVERY_SECS {

@@ -36,6 +36,10 @@ pub struct Config {
     /// When true: restore logs when codex process appears; hard-shield after it exits.
     /// Pair with codex launcher wrapper to avoid start-race (restore-before-exec).
     pub codex_auto_guard: bool,
+    /// logs_* on RAM/store + PATH codex shim (deploy-codex-protect). Skip hard-shield while on.
+    pub codex_logs_ram: bool,
+    /// Experimental: kernel DiskIO ETW for byte-accurate rank (needs admin; default off).
+    pub etw_disk: bool,
     pub codex_home: PathBuf,
     pub codex_scan_period_sec: u32,
     /// Seconds after codex exit before auto hard-shield (avoid thrash on restart).
@@ -60,6 +64,8 @@ impl Default for Config {
             persist_stats: false,
             codex_notify: false,
             codex_auto_guard: false,
+            codex_logs_ram: false,
+            etw_disk: false,
             codex_home: directories::UserDirs::new()
                 .map(|u| u.home_dir().join(".codex"))
                 .unwrap_or_else(|| PathBuf::from(r".\.codex")),
@@ -104,6 +110,12 @@ impl Config {
         }
         if let Some(b) = bool_key(v, &["codex_auto_guard", "CodexAutoGuard"]) {
             c.codex_auto_guard = b;
+        }
+        if let Some(b) = bool_key(v, &["codex_logs_ram", "CodexLogsRam"]) {
+            c.codex_logs_ram = b;
+        }
+        if let Some(b) = bool_key(v, &["etw_disk", "EtwDisk", "experimental_etw"]) {
+            c.etw_disk = b;
         }
         if let Some(n) = u64_key(v, &["codex_guard_grace_sec", "CodexGuardGraceSec"]) {
             c.codex_guard_grace_sec = n.max(2) as u32;

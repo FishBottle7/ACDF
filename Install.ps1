@@ -1,8 +1,9 @@
 # ACDF 部署器 (用户安装 / 卸载)
 #
-# 用法 (普通用户权限即可):
+# 用法 (普通用户权限即可; ETW 最高权限任务需管理员同意一次):
 #   pwsh -File Install.ps1                  # 交互式向导, 推荐
 #   pwsh -File Install.ps1 -Silent -Persist # 静默安装并开启 PersistStats
+#   pwsh -File Install.ps1 -EtwDisk         # 开实验 ETW + 登录最高权限任务(需 UAC 一次)
 #   pwsh -File Install.ps1 -Uninstall       # 卸载
 
 [CmdletBinding()]
@@ -11,7 +12,11 @@ param(
     [switch]$Persist,
     [switch]$Uninstall,
     [switch]$NoScheduledTask,
-    [switch]$NoTray            # 不创建开机自启, 仅 GUI
+    [switch]$NoTray,           # 不创建开机自启, 仅 GUI
+    [switch]$CodexLogsRam,     # 开启 logs_* → 小容量盘/内存后端 + 登录 Ensure
+    [switch]$NoCodexLogsRam,
+    [switch]$EtwDisk,          # 实验 ETW 磁盘追踪 + 计划任务 RunLevel Highest
+    [switch]$NoEtwDisk
 )
 
 $ErrorActionPreference = 'Stop'
@@ -137,8 +142,19 @@ function Get-AcdfGuiPath {
     return $null
 }
 
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = [Security.Principal.WindowsPrincipal]::new($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 function Register-ScheduledTaskDiskWatch {
-    param([bool]$EnablePersist)
+    param(
+        [bool]$EnablePersist,
+        # Highest = 登录后以提升令牌跑 daemon（Kernel ETW 需要）；只在安装时 UAC 一次
+        [ValidateSet('Limited', 'Highest')]
+        [string]$RunLevel = 'Limited'
+    )
     $null = $EnablePersist  # config.json handles persist; daemon reads it
 
     $daemon = Get-AcdfDaemonPath
@@ -148,7 +164,6 @@ function Register-ScheduledTaskDiskWatch {
         $run = Join-Path $root 'ACDF-Run.ps1'
         $action = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$run`""
     } else {
-        # 直接启动 Rust daemon (进程内 AUMID → Toast 发送者为 ACDF)
         $action = New-ScheduledTaskAction -Execute $daemon -WorkingDirectory (Split-Path $daemon -Parent)
         Write-Ok "监控目标: $daemon"
     }
@@ -156,7 +171,57 @@ function Register-ScheduledTaskDiskWatch {
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    $rl = if ($RunLevel -eq 'Highest') {
+        [Microsoft.PowerShell.Cmdletization.GeneratedTypes.ScheduledTask.RunLevelEnum]::Highest
+    } else {
+        [Microsoft.PowerShell.Cmdletization.GeneratedTypes.ScheduledTask.RunLevelEnum]::Limited
+    }
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel $rl
+
+    if ($RunLevel -eq 'Highest' -and -not (Test-IsAdmin)) {
+        Write-Warning "Highest 计划任务需要管理员注册一次。将弹出 UAC…"
+        $regScript = Join-Path $env:TEMP 'acdf-reg-highest-task.ps1'
+        $daemonEsc = $daemon -replace "'", "''"
+        $wd = if ($daemon) { Split-Path $daemon -Parent } else { $root }
+        $wdEsc = $wd -replace "'", "''"
+        $user = $env:USERNAME
+        @"
+`$ErrorActionPreference = 'Stop'
+`$taskName = '$taskName'
+`$daemon = '$daemonEsc'
+`$wd = '$wdEsc'
+`$user = '$user'
+if (Get-ScheduledTask -TaskName `$taskName -EA SilentlyContinue) {
+  Unregister-ScheduledTask -TaskName `$taskName -Confirm:`$false
+}
+if (`$daemon -and (Test-Path -LiteralPath `$daemon)) {
+  `$action = New-ScheduledTaskAction -Execute `$daemon -WorkingDirectory `$wd
+} else {
+  `$run = Join-Path '$root' 'ACDF-Run.ps1'
+  `$action = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ``"`$run``""
+}
+`$trigger = New-ScheduledTaskTrigger -AtLogOn -User "`$env:USERDOMAIN\`$user"
+`$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+`$principal = New-ScheduledTaskPrincipal -UserId `$user -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName `$taskName -Action `$action -Trigger `$trigger -Settings `$settings -Principal `$principal -Force | Out-Null
+Start-ScheduledTask -TaskName `$taskName -EA SilentlyContinue
+"@ | Set-Content -LiteralPath $regScript -Encoding UTF8
+        try {
+            Start-Process pwsh -Verb RunAs -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $regScript
+            ) -Wait
+            $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($t -and $t.Principal.RunLevel -eq 'Highest') {
+                Write-Ok "已注册计划任务: $taskName (登录自启 · 最高权限 · 此后无 UAC)"
+            } else {
+                Write-Warning "Highest 任务可能未注册成功（UAC 取消？）。已回退尝试 Limited。"
+                Register-ScheduledTaskDiskWatch -EnablePersist $EnablePersist -RunLevel Limited
+            }
+        } catch {
+            Write-Warning "提升注册失败: $($_.Exception.Message)"
+        }
+        return
+    }
 
     try {
         $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -166,12 +231,17 @@ function Register-ScheduledTaskDiskWatch {
         }
         Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
             -Settings $settings -Principal $principal -Force | Out-Null
-        Write-Ok "已注册计划任务: $taskName (开机自启)"
+        $lvl = if ($RunLevel -eq 'Highest') { '最高权限(ETW)' } else { '普通用户' }
+        Write-Ok "已注册计划任务: $taskName (开机自启 · $lvl)"
         Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        # Also start daemon now if not running
         if ($daemon -and -not (Get-Process -Name acdf-daemon -ErrorAction SilentlyContinue)) {
-            Start-Process -FilePath $daemon -WorkingDirectory (Split-Path $daemon -Parent) -WindowStyle Hidden
-            Write-Step "已启动 daemon"
+            if ($RunLevel -eq 'Highest') {
+                # Task already started elevated; avoid double limited instance
+                Write-Step "已通过计划任务启动 daemon (Highest)"
+            } else {
+                Start-Process -FilePath $daemon -WorkingDirectory (Split-Path $daemon -Parent) -WindowStyle Hidden
+                Write-Step "已启动 daemon"
+            }
         }
     } catch {
         Write-Warning "计划任务注册失败: $($_.Exception.Message)"
@@ -179,12 +249,33 @@ function Register-ScheduledTaskDiskWatch {
 }
 
 function Unregister-ScheduledTaskDiskWatch {
-    foreach ($name in @($taskName, $trayTaskName)) {
+    foreach ($name in @($taskName, $trayTaskName, 'ACDF-CodexLogsRam')) {
         $existing = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         if ($existing) {
             Unregister-ScheduledTask -TaskName $name -Confirm:$false
             Write-Step "已删除计划任务: $name"
         }
+    }
+}
+
+function Install-CodexLogsRam {
+    $deploy = Join-Path $root 'tools\deploy-codex-protect.ps1'
+    if (-not (Test-Path -LiteralPath $deploy)) {
+        Write-Warning "缺少 $deploy"
+        return $false
+    }
+    Write-Step "一键 Codex 防护：logs 存储 + 登录 Ensure + PATH codex 包装 + 快捷方式"
+    try {
+        & pwsh -NoProfile -ExecutionPolicy Bypass -File $deploy
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            Write-Warning "deploy-codex-protect 退出码 $LASTEXITCODE"
+            return $false
+        }
+        Write-Ok "Codex 防护已部署（GUI Codex 页也可一键部署/撤销）"
+        return $true
+    } catch {
+        Write-Warning "deploy 失败: $($_.Exception.Message)"
+        return $false
     }
 }
 
@@ -252,6 +343,14 @@ function Uninstall-Shortcuts {
 # ============ 主流程 ============
 if ($Uninstall) {
     Write-Host "ACDF 卸载中..." -ForegroundColor Yellow
+    $deploy = Join-Path $root 'tools\deploy-codex-protect.ps1'
+    if (Test-Path -LiteralPath $deploy) {
+        try {
+            & pwsh -NoProfile -ExecutionPolicy Bypass -File $deploy -Undo
+        } catch {
+            Write-Warning "protect undo: $($_.Exception.Message)"
+        }
+    }
     Unregister-ScheduledTaskDiskWatch
     Unregister-Protocol
     Uninstall-Shortcuts
@@ -273,19 +372,45 @@ if (-not $Silent -and -not $Persist) {
     $Persist = ($answer -ne 'N' -and $answer -ne 'n')
 }
 
-# codex_notify: 仅 toast 提示；codex_auto_guard: 退出后硬屏蔽 + 建议用 tools/codex-acdf.ps1 启动
+# codex_notify / auto_guard / logs ram / etw
+$logsRamOn = $false
+if ($CodexLogsRam) { $logsRamOn = $true }
+if ($NoCodexLogsRam) { $logsRamOn = $false }
+$etwOn = $false
+if ($EtwDisk) { $etwOn = $true }
+if ($NoEtwDisk) { $etwOn = $false }
+
 if (-not $Silent) {
     Write-Host ""
     Write-Host "是否开启 codex 日志文件检测提示? (仅通知)" -ForegroundColor Yellow
     $shield = Read-Host "  开启提示? [Y/N] (默认=N)"
     $shieldOn = ($shield -eq 'Y' -or $shield -eq 'y')
     Write-Host ""
-    Write-Host "是否开启 Codex 自动守卫? (退出后硬屏蔽 logs；启动请用 tools\codex-acdf.ps1 先解锁)" -ForegroundColor Yellow
+    Write-Host "是否开启 Codex 自动守卫? (退出后硬屏蔽 logs；启动请用 tools\codex-acdf.ps1)" -ForegroundColor Yellow
     $ag = Read-Host "  开启自动守卫? [Y/N] (默认=N)"
     $autoGuard = ($ag -eq 'Y' -or $ag -eq 'y')
+    if (-not $CodexLogsRam -and -not $NoCodexLogsRam) {
+        Write-Host ""
+        Write-Host "是否一键部署 Codex 防护? (推荐)" -ForegroundColor Yellow
+        Write-Host "  · logs 转小容量存储 + 登录 Ensure"
+        Write-Host "  · PATH 包装 codex → 启动前 Ensure/解锁"
+        Write-Host "  · 改写常见 Codex 快捷方式"
+        Write-Host "  真·停 SSD 磨损需 OSFMount/ImDisk；否则 Dir 后端仍写盘"
+        $lr = Read-Host "  一键部署? [Y/N] (默认=Y)"
+        $logsRamOn = ($lr -ne 'N' -and $lr -ne 'n')
+    }
+    if (-not $EtwDisk -and -not $NoEtwDisk) {
+        Write-Host ""
+        Write-Host "是否开启实验性 ETW 磁盘追踪? (更准的字节排行)" -ForegroundColor Yellow
+        Write-Host "  需要: 安装时 UAC 一次 → 计划任务「最高权限」登录自启，之后不再弹 UAC"
+        Write-Host "  默认关: 普通用户 PDH 即可；ETW 失败会自动回退 PDH"
+        $ew = Read-Host "  开启 ETW + 最高权限自启? [Y/N] (默认=N)"
+        $etwOn = ($ew -eq 'Y' -or $ew -eq 'y')
+    }
 } else {
     $shieldOn = $false
     $autoGuard = $false
+    if (-not $CodexLogsRam -and -not $NoCodexLogsRam) { $logsRamOn = $false }
 }
 
 Write-Host ""
@@ -297,7 +422,8 @@ Register-Protocol
 
 Write-Step "2. 计划任务 / 开机自启 (Rust daemon)"
 if (-not $NoScheduledTask) {
-    Register-ScheduledTaskDiskWatch -EnablePersist $Persist
+    $rl = if ($etwOn) { 'Highest' } else { 'Limited' }
+    Register-ScheduledTaskDiskWatch -EnablePersist $Persist -RunLevel $rl
 } else {
     Write-Step "已跳过 (-NoScheduledTask)"
 }
@@ -305,7 +431,14 @@ if (-not $NoScheduledTask) {
 Write-Step "3. 开始菜单快捷方式"
 $menuDir = Install-Shortcuts
 
-Write-Step "4. 写入配置 %LOCALAPPDATA%\ACDF\config.json"
+Write-Step "4. Codex logs RAM / 自动 Ensure"
+if ($logsRamOn) {
+    $null = Install-CodexLogsRam
+} else {
+    Write-Step "已跳过 logs RAM (可用 -CodexLogsRam 或 tools\codex-logs-ram.ps1 -Enable -InstallStartup)"
+}
+
+Write-Step "5. 写入配置 %LOCALAPPDATA%\ACDF\config.json"
 $cfgDir = Join-Path $env:LOCALAPPDATA 'ACDF'
 if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
 $cfgPath = Join-Path $cfgDir 'config.json'
@@ -314,6 +447,9 @@ $cfgObj = [ordered]@{
     persist_stats     = [bool]$Persist
     codex_notify      = [bool]$shieldOn
     codex_auto_guard  = [bool]$autoGuard
+    codex_logs_ram    = [bool]$logsRamOn
+    etw_disk          = [bool]$etwOn
+    sample_interval_ms = 500
     InstalledAt       = (Get-Date).ToString('o')
     InstallDir        = $root
 }
@@ -336,7 +472,8 @@ Write-Host ""
 Write-Host "ACDF (Anti Codex Disk Fxxk) 部署完成." -ForegroundColor Green
 Write-Host "  配置:     $cfgPath"
 Write-Host "  数据:     $cfgDir"
-Write-Host "  计划任务: $taskName"
+Write-Host "  计划任务: $taskName  $(if ($etwOn) { '(Highest/ETW)' } else { '(Limited)' })"
+Write-Host "  etw_disk: $($etwOn)"
 Write-Host "  daemon:   $(if ($daemon) { $daemon } else { '(未编译)' })"
 Write-Host "  GUI:      $(if ($gui) { $gui } else { '(未编译)' })"
 Write-Host "  开始菜单: $menuDir"
@@ -348,7 +485,10 @@ if ($gui) {
 } else {
     Write-Host "  cd rust; cargo build -p disk-watch-gui --release"
 }
-Write-Host "Codex 启动包装 (先解锁再跑, 防 hard-shield 起不来):"
+Write-Host "Codex 启动包装 (Ensure logs 存储 + unlock + 真 codex):"
 Write-Host "  pwsh -File `"$(Join-Path $root 'tools\codex-acdf.ps1')`" -- %*"
-Write-Host "  或把 tools 目录前置 PATH 后用 codex-acdf"
+Write-Host "logs RAM 状态: pwsh -File `"$(Join-Path $root 'tools\codex-logs-ram.ps1')`" -Status"
+Write-Host "仅补开 ETW 自启: pwsh -File Install.ps1 -EtwDisk -NoScheduledTask:`$false  (会 UAC 一次)"
 Write-Host "卸载: pwsh -File `"$(Join-Path $root 'Install.ps1')`" -Uninstall"
+Write-Host ""
+Write-Host "权限说明: 默认 Limited 普通用户常驻; ETW 用 Highest 任务 = 安装时同意一次, 登录后自动提升、不再弹 UAC。" -ForegroundColor DarkGray
