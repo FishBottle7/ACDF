@@ -31,19 +31,14 @@ pub struct Config {
     pub sample_interval_sec: u32,
     pub cooldown_sec: u32,
     pub persist_stats: bool,
-    /// Daemon may *notify* about codex log files. Never auto-shield without auto_guard.
+    /// Daemon may *notify* about codex log files (never mutates them).
     pub codex_notify: bool,
-    /// When true: restore logs when codex process appears; hard-shield after it exits.
-    /// Pair with codex launcher wrapper to avoid start-race (restore-before-exec).
-    pub codex_auto_guard: bool,
-    /// logs_* on RAM/store + PATH codex shim (deploy-codex-protect). Skip hard-shield while on.
+    /// logs_* on RAM/store + PATH codex shim (deploy-codex-protect).
     pub codex_logs_ram: bool,
-    /// Experimental: kernel DiskIO ETW for byte-accurate rank (needs admin; default off).
+    /// Kernel DiskIO ETW for byte-accurate rank (needs admin; default off).
     pub etw_disk: bool,
     pub codex_home: PathBuf,
     pub codex_scan_period_sec: u32,
-    /// Seconds after codex exit before auto hard-shield (avoid thrash on restart).
-    pub codex_guard_grace_sec: u32,
     pub whitelist_reload_sec: u32,
     pub data_dir: PathBuf,
 }
@@ -64,14 +59,12 @@ impl Default for Config {
             cooldown_sec: 60,
             persist_stats: false,
             codex_notify: false,
-            codex_auto_guard: false,
             codex_logs_ram: false,
             etw_disk: false,
             codex_home: directories::UserDirs::new()
                 .map(|u| u.home_dir().join(".codex"))
                 .unwrap_or_else(|| PathBuf::from(r".\.codex")),
             codex_scan_period_sec: 60,
-            codex_guard_grace_sec: 8,
             whitelist_reload_sec: 30,
             data_dir: dd,
         }
@@ -100,26 +93,17 @@ impl Config {
         if let Some(b) = bool_key(v, &["persist_stats", "PersistStats"]) {
             c.persist_stats = b;
         }
-        // codex_notify: prefer explicit codex_notify; CodexShield from Install is NOT auto-shield —
-        // only use CodexShield if codex_notify missing (legacy). Prefer codex_notify first.
+        // codex_notify: prefer explicit; legacy Install wrote CodexShield for notify intent.
         if let Some(b) = bool_key(v, &["codex_notify"]) {
             c.codex_notify = b;
         } else if let Some(b) = bool_key(v, &["CodexShield"]) {
-            // Install historically wrote CodexShield for notify intent when true;
-            // when false, leave default false (do not force off if only false present with notify true — handled above)
             c.codex_notify = b;
-        }
-        if let Some(b) = bool_key(v, &["codex_auto_guard", "CodexAutoGuard"]) {
-            c.codex_auto_guard = b;
         }
         if let Some(b) = bool_key(v, &["codex_logs_ram", "CodexLogsRam"]) {
             c.codex_logs_ram = b;
         }
         if let Some(b) = bool_key(v, &["etw_disk", "EtwDisk", "experimental_etw"]) {
             c.etw_disk = b;
-        }
-        if let Some(n) = u64_key(v, &["codex_guard_grace_sec", "CodexGuardGraceSec"]) {
-            c.codex_guard_grace_sec = n.max(2) as u32;
         }
 
         if let Some(n) = u64_key(v, &["write_bytes_threshold", "WriteBytesThreshold"]) {

@@ -133,6 +133,18 @@ pub fn show(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)
             target: "acdf_toast",
             "toast Show failed: {e} — check Focus Assist, elev. session, AUMID registration"
         );
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let p = std::path::PathBuf::from(local).join("ACDF").join("acdf.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&p)
+            {
+                use std::io::Write;
+                let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                let _ = writeln!(f, "[{ts}][toast] Show failed: {e}");
+            }
+        }
     }
 }
 

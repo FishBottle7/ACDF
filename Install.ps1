@@ -372,7 +372,7 @@ if (-not $Silent -and -not $Persist) {
     $Persist = ($answer -ne 'N' -and $answer -ne 'n')
 }
 
-# codex_notify / auto_guard / logs ram / etw
+# codex_notify / logs ram / etw (no hard shield)
 $logsRamOn = $false
 if ($CodexLogsRam) { $logsRamOn = $true }
 if ($NoCodexLogsRam) { $logsRamOn = $false }
@@ -382,18 +382,14 @@ if ($NoEtwDisk) { $etwOn = $false }
 
 if (-not $Silent) {
     Write-Host ""
-    Write-Host "是否开启 codex 日志文件检测提示? (仅通知)" -ForegroundColor Yellow
+    Write-Host "是否开启 codex 日志文件检测提示? (仅通知，不屏蔽)" -ForegroundColor Yellow
     $shield = Read-Host "  开启提示? [Y/N] (默认=N)"
     $shieldOn = ($shield -eq 'Y' -or $shield -eq 'y')
-    Write-Host ""
-    Write-Host "是否开启 Codex 自动守卫? (退出后硬屏蔽 logs；启动请用 tools\codex-acdf.ps1)" -ForegroundColor Yellow
-    $ag = Read-Host "  开启自动守卫? [Y/N] (默认=N)"
-    $autoGuard = ($ag -eq 'Y' -or $ag -eq 'y')
     if (-not $CodexLogsRam -and -not $NoCodexLogsRam) {
         Write-Host ""
-        Write-Host "是否一键部署 Codex 防护? (推荐)" -ForegroundColor Yellow
+        Write-Host "是否一键部署 Codex logs 防护? (推荐)" -ForegroundColor Yellow
         Write-Host "  · logs 转小容量存储 + 登录 Ensure"
-        Write-Host "  · PATH 包装 codex → 启动前 Ensure/解锁"
+        Write-Host "  · PATH 包装 codex → 启动前 Ensure"
         Write-Host "  · 改写常见 Codex 快捷方式"
         Write-Host "  真·停 SSD 磨损需 OSFMount/ImDisk；否则 Dir 后端仍写盘"
         $lr = Read-Host "  一键部署? [Y/N] (默认=Y)"
@@ -401,7 +397,7 @@ if (-not $Silent) {
     }
     if (-not $EtwDisk -and -not $NoEtwDisk) {
         Write-Host ""
-        Write-Host "是否开启实验性 ETW 磁盘追踪? (更准的字节排行)" -ForegroundColor Yellow
+        Write-Host "是否开启 ETW 磁盘追踪? (更准的字节排行)" -ForegroundColor Yellow
         Write-Host "  需要: 安装时 UAC 一次 → 计划任务「最高权限」登录自启，之后不再弹 UAC"
         Write-Host "  默认关: 普通用户 PDH 即可；ETW 失败会自动回退 PDH"
         $ew = Read-Host "  开启 ETW + 最高权限自启? [Y/N] (默认=N)"
@@ -409,7 +405,6 @@ if (-not $Silent) {
     }
 } else {
     $shieldOn = $false
-    $autoGuard = $false
     if (-not $CodexLogsRam -and -not $NoCodexLogsRam) { $logsRamOn = $false }
 }
 
@@ -444,14 +439,13 @@ if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Path 
 $cfgPath = Join-Path $cfgDir 'config.json'
 # Merge: do not clobber unknown keys if file exists
 $cfgObj = [ordered]@{
-    persist_stats     = [bool]$Persist
-    codex_notify      = [bool]$shieldOn
-    codex_auto_guard  = [bool]$autoGuard
-    codex_logs_ram    = [bool]$logsRamOn
-    etw_disk          = [bool]$etwOn
+    persist_stats      = [bool]$Persist
+    codex_notify       = [bool]$shieldOn
+    codex_logs_ram     = [bool]$logsRamOn
+    etw_disk           = [bool]$etwOn
     sample_interval_ms = 500
-    InstalledAt       = (Get-Date).ToString('o')
-    InstallDir        = $root
+    InstalledAt        = (Get-Date).ToString('o')
+    InstallDir         = $root
 }
 if (Test-Path -LiteralPath $cfgPath) {
     try {

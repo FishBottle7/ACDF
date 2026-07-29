@@ -1,24 +1,14 @@
-# ACDF: Codex logs_* on small store (RAM disk preferred) → SSD TBW from logs ≈ 0.
+# ACDF: put Codex logs_* on a real RAM disk (OSFMount/ImDisk) → SSD TBW from logs ≈ 0.
 # Never touches state_*/goals_*/memories_*.
 #
-# Defaults: SizeMB=50, CapMB=40 (ring wipe). History disposable.
+# Defaults: SizeMB=512 (OSFMount needs large empty RAM to format).
 #
-# Setup once:
+#   .\codex-logs-ram.ps1 -Status
 #   .\codex-logs-ram.ps1 -Enable -InstallStartup
-# Reboot / login (automatic):
-#   scheduled task → -Ensure   (recreate disk + empty log links)
-# Launcher also calls -Ensure before codex start.
+#   .\codex-logs-ram.ps1 -Ensure
+#   .\codex-logs-ram.ps1 -Disable [-CopyBack]
 #
-# Backends:
-#   Auto     — ImDisk / OSFMount if present, else Dir (see note)
-#   ImDisk / OSFMount — real RAM disk (zero NAND for logs)
-#   Dir      — folder store (for tests; still on SSD unless StoreRoot is RAM)
-#
-#   -Status -Enable -Disable -Ensure -Watch -RingOnce
-#   -InstallStartup -UninstallStartup -TryCreateRamDisk
-#   -Backend Auto|ImDisk|OSFMount|Dir  -StoreRoot <path>  -Drive R
-#
-# Symlinks: Developer Mode or Admin. Close Codex before -Enable/-Disable.
+# OSFMount requires Administrator. Non-admin -Enable will UAC-elevate osf-mount-ram.ps1 once.
 
 [CmdletBinding()]
 param(
@@ -35,8 +25,8 @@ param(
     [ValidateSet('Auto', 'ImDisk', 'OSFMount', 'Dir')]
     [string]$Backend = 'Auto',
     [char]$Drive = 'R',
-    [int]$SizeMB = 50,
-    [int]$CapMB = 40,
+    [int]$SizeMB = 512,
+    [int]$CapMB = 400,
     [int]$WatchSec = 5,
     [string]$StoreRoot = '',
     [string]$CodexHome = $(Join-Path $env:USERPROFILE '.codex'),
@@ -44,10 +34,41 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try {
+    if (Get-Variable PSStyle -ErrorAction SilentlyContinue) {
+        $PSStyle.OutputRendering = 'PlainText'
+    }
+} catch {}
+$env:NO_COLOR = '1'
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+    $OutputEncoding = [Console]::OutputEncoding
+} catch {}
+
 $script:SelfPath = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
+$script:ToolsDir = Split-Path $script:SelfPath -Parent
 $prefsPath = Join-Path $env:LOCALAPPDATA 'ACDF\codex-logs-ram.json'
 $taskName = 'ACDF-CodexLogsRam'
 $defaultDirStore = Join-Path $env:LOCALAPPDATA 'ACDF\logs-ram-store'
+$osfHelper = Join-Path $script:ToolsDir 'osf-mount-ram.ps1'
+$osfResult = Join-Path $env:LOCALAPPDATA 'ACDF\osf-mount-result.txt'
+$osfDetail = Join-Path $env:LOCALAPPDATA 'ACDF\osf-mount-detail.log'
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = [Security.Principal.WindowsPrincipal]::new($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Wait-DriveReady([char]$Letter, [int]$Sec = 30) {
+    $root = '{0}:\' -f $Letter
+    $deadline = (Get-Date).AddSeconds($Sec)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $root) { return $true }
+        Start-Sleep -Milliseconds 400
+    }
+    return (Test-Path -LiteralPath $root)
+}
 
 function Read-RamPrefs {
     $p = [ordered]@{
@@ -82,21 +103,20 @@ if ($loadPrefs -or ((Test-Path -LiteralPath $prefsPath) -and -not $Enable -and -
     if (-not $PSBoundParameters.ContainsKey('StoreRoot') -and $saved.StoreRoot) { $StoreRoot = $saved.StoreRoot }
 }
 
-if ($CapMB -ge $SizeMB) { $CapMB = [Math]::Max(8, $SizeMB - 8) }
+if ($CapMB -ge $SizeMB) { $CapMB = [Math]::Max(8, $SizeMB - 64) }
 $marker = Join-Path $CodexHome '.acdf-logs-on-ram'
-$driveRoot = ('{0}:\' -f $Drive)
+$driveRoot = '{0}:\' -f $Drive
 
 function Resolve-EffectiveBackend {
     if ($Backend -eq 'Dir') { return 'Dir' }
     if ($Backend -eq 'ImDisk' -or $Backend -eq 'OSFMount') { return $Backend }
-    # Auto: real RAM only — never silently fall back to Dir (SSD wear)
     $osf = @(
         "${env:ProgramFiles}\OSFMount\OSFMount.com",
         "${env:ProgramFiles(x86)}\OSFMount\OSFMount.com"
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($osf) { return 'OSFMount' }
     if (Get-Command imdisk -ErrorAction SilentlyContinue) { return 'ImDisk' }
-    throw 'No RAM disk tool (OSFMount/ImDisk). Run deploy-codex-protect.ps1 to winget-install OSFMount, or pass -Backend Dir for tests only.'
+    throw 'No RAM disk tool (OSFMount/ImDisk). Run deploy-codex-protect.ps1 first.'
 }
 
 function Get-RamLogsDir {
@@ -156,7 +176,7 @@ function New-FileSymlink([string]$Link, [string]$Target) {
     } catch {
         $null = cmd /c "mklink `"$Link`" `"$Target`""
         if (-not (Test-Path -LiteralPath $Link)) {
-            throw "Symlink failed: $Link -> $Target (enable Developer Mode or run Admin). $_"
+            throw "Symlink failed: $Link -> $Target (enable Developer Mode or Admin). $_"
         }
     }
 }
@@ -222,6 +242,91 @@ function Test-StoreReady([string]$EffBackend) {
     return (Test-Path -LiteralPath $driveRoot)
 }
 
+function Mount-OsfRamDisk {
+    param([char]$Letter, [int]$SizeMb)
+    if (-not (Test-Path -LiteralPath $osfHelper)) {
+        throw "Missing helper: $osfHelper"
+    }
+    $size = [Math]::Max(512, $SizeMb)
+    $root = '{0}:\' -f $Letter
+    if (Test-Path -LiteralPath $root) {
+        Write-Host "Drive ${Letter}: already exists"
+        return
+    }
+
+    Remove-Item -LiteralPath $osfResult -Force -ErrorAction SilentlyContinue
+    # MUST be string[] — a single concatenated string breaks Start-Process parsing
+    $psiArgs = @(
+        '-NoProfile',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', $osfHelper,
+        '-Drive', "$Letter",
+        '-SizeMB', "$size",
+        '-ResultFile', $osfResult
+    )
+
+    Write-Host "OSFMount: create ${size}M RAM disk (Administrator required)..."
+    Write-Host "helper=$osfHelper"
+
+    if (Test-IsAdmin) {
+        Write-Host 'Already admin — mounting without UAC...'
+        & pwsh @psiArgs
+        $helperExit = $LASTEXITCODE
+    } else {
+        Write-Host 'UAC: click Yes to allow OSFMount RAM disk...'
+        $p = Start-Process -FilePath 'pwsh.exe' -ArgumentList $psiArgs -Verb RunAs -Wait -PassThru -WindowStyle Hidden
+        $helperExit = if ($null -ne $p.ExitCode) { [int]$p.ExitCode } else { 1 }
+        if ($helperExit -ne 0 -and -not (Test-Path -LiteralPath $osfResult)) {
+            throw "UAC cancelled or elevation failed (exit=$helperExit). You must click Yes."
+        }
+    }
+
+    # Wait for result file + drive (elevated process may finish slightly after -Wait in edge cases)
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline) {
+        if ((Test-Path -LiteralPath $osfResult) -and (Wait-DriveReady $Letter 1)) { break }
+        if (Test-Path -LiteralPath $osfResult) {
+            $txt = Get-Content $osfResult -Raw -ErrorAction SilentlyContinue
+            if ($txt -match 'drive=([A-Z])') {
+                $script:Drive = [char]$Matches[1]
+                $Letter = $script:Drive
+                $driveRoot = '{0}:\' -f $Drive
+                if (Test-Path $driveRoot) { break }
+            }
+            if ($txt -match 'exit=0') { break }
+            if ($txt -match 'exit=([1-9])') { break }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    $detail = if (Test-Path $osfDetail) { Get-Content $osfDetail -Raw -ErrorAction SilentlyContinue } else { '' }
+    $res = if (Test-Path $osfResult) { Get-Content $osfResult -Raw -ErrorAction SilentlyContinue } else { '' }
+
+    if ($res -match 'drive=([A-Z])') {
+        $script:Drive = [char]$Matches[1]
+        $Letter = $script:Drive
+        $driveRoot = '{0}:\' -f $Drive
+    }
+
+    if (-not (Test-Path -LiteralPath ('{0}:\' -f $Letter))) {
+        $msg = @"
+OSFMount could not create drive ${Letter}:.
+
+$result
+--- osf-mount-detail.log ---
+$detail
+
+Fix:
+1) On UAC dialog click Yes (must appear and be approved)
+2) Or open elevated PowerShell and run:
+   pwsh -File `"$osfHelper`" -Drive $Letter -SizeMB $size
+3) Check OSFMount driver is healthy (Device Manager)
+"@
+        throw $msg.Trim()
+    }
+    Write-Host "OK: RAM disk ${Letter}: ready"
+}
+
 function Ensure-Store {
     param([string]$EffBackend)
     if ($EffBackend -eq 'Dir') {
@@ -231,34 +336,39 @@ function Ensure-Store {
         }
         $logs = Join-Path $root 'acdf-codex-logs'
         New-Item -ItemType Directory -Path $logs -Force | Out-Null
-        Write-Host "Dir store ready: $logs" -ForegroundColor DarkGray
-        if ($root -like (Join-Path $env:LOCALAPPDATA 'ACDF*')) {
-            Write-Warning 'Backend=Dir on LOCALAPPDATA still writes SSD. Install OSFMount/ImDisk for real TBW protection.'
-        }
+        Write-Host "Dir store ready: $logs"
+        Write-Warning 'Dir backend still writes SSD (test only).'
         return
     }
     if (Test-Path -LiteralPath $driveRoot) {
         New-Item -ItemType Directory -Path (Get-RamLogsDir $EffBackend) -Force | Out-Null
         return
     }
-    if ($EffBackend -eq 'ImDisk') {
-        $imdisk = Get-Command imdisk -ErrorAction SilentlyContinue
-        if (-not $imdisk) { throw 'ImDisk not found in PATH.' }
-        Write-Host "Creating ${SizeMB}MB ImDisk at ${Drive}: ..."
-        & imdisk -a -s "${SizeMB}M" -m "${Drive}:" -p '/fs:ntfs /q /y'
-        if (-not (Test-Path -LiteralPath $driveRoot)) { throw 'ImDisk create failed (need Admin?).' }
-        Write-Host 'OK (ImDisk).' -ForegroundColor Green
-    } elseif ($EffBackend -eq 'OSFMount') {
-        $osf = @(
-            "${env:ProgramFiles}\OSFMount\OSFMount.com",
-            "${env:ProgramFiles(x86)}\OSFMount\OSFMount.com"
-        ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-        if (-not $osf) { throw 'OSFMount.com not found. winget install PassMark.OSFMount' }
-        Write-Host "Creating ${SizeMB}MB OSFMount at ${Drive}: ..."
-        & $osf -a -t vm -s "${SizeMB}M" -o format,hd -m "${Drive}:"
-        Start-Sleep -Seconds 2
-        if (-not (Test-Path -LiteralPath $driveRoot)) { throw 'OSFMount create failed.' }
-        Write-Host 'OK (OSFMount).' -ForegroundColor Green
+    if ($EffBackend -eq 'OSFMount') {
+        Mount-OsfRamDisk -Letter $Drive -SizeMb $SizeMB
+        # Drive letter may have been reassigned by helper
+        $driveRoot = '{0}:\' -f $Drive
+    } elseif ($EffBackend -eq 'ImDisk') {
+        $imdisk = (Get-Command imdisk -ErrorAction SilentlyContinue).Source
+        if (-not $imdisk) { throw 'ImDisk not found' }
+        $size = [Math]::Max(512, $SizeMB)
+        if (Test-IsAdmin) {
+            & $imdisk -a -s "${size}M" -m "${Drive}:" -p '/fs:ntfs /q /y'
+        } else {
+            $helper = Join-Path $env:TEMP ("acdf-imdisk-" + [guid]::NewGuid().ToString('n') + ".ps1")
+            @"
+& '$($imdisk.Replace("'","''"))' -a -s '${size}M' -m '${Drive}:' -p '/fs:ntfs /q /y'
+if (Test-Path '${Drive}:\') { exit 0 } else { exit 1 }
+"@ | Set-Content $helper -Encoding utf8
+            try {
+                $null = Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$helper) -Verb RunAs -Wait
+            } finally {
+                Remove-Item $helper -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not (Wait-DriveReady $Drive 40)) {
+            throw "ImDisk failed to create ${Drive}:"
+        }
     } else {
         throw "Unknown backend $EffBackend"
     }
@@ -282,7 +392,6 @@ function Link-MainLogs {
         $pre = Get-LogsTotalBytes $CodexHome
         foreach ($f in (Get-LogFiles $CodexHome)) {
             if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                # refresh link target to current ram dir
                 $ramDest = Join-Path $RamDir $f.Name
                 if (-not (Test-Path -LiteralPath $ramDest)) { New-EmptySqliteFile $ramDest }
                 New-FileSymlink -Link $f.FullName -Target $ramDest
@@ -310,7 +419,6 @@ function Link-MainLogs {
         }
     }
 
-    # Ensure at least logs_2.sqlite link after reboot (empty is fine)
     $mainName = 'logs_2.sqlite'
     $existingMain = Get-ChildItem -LiteralPath $CodexHome -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^logs_.*\.sqlite$' -and $_.Name -notmatch '-wal|-shm' } |
@@ -319,7 +427,6 @@ function Link-MainLogs {
 
     $ramMain = Join-Path $RamDir $mainName
     if (-not (Test-Path -LiteralPath $ramMain)) { New-EmptySqliteFile $ramMain }
-    # drop orphan wal/shm on codex home if plain files
     foreach ($side in @("$mainName-wal", "$mainName-shm")) {
         $p = Join-Path $CodexHome $side
         if (Test-Path -LiteralPath $p) {
@@ -333,8 +440,12 @@ function Link-MainLogs {
     $need = $true
     if (Test-Path -LiteralPath $linkMain) {
         $t = Get-LinkTarget $linkMain
-        if ($t -and (Test-Path -LiteralPath $t) -and ($t -eq $ramMain -or $t.Equals($ramMain, [StringComparison]::OrdinalIgnoreCase))) {
-            $need = $false
+        if ($t -and (Test-Path -LiteralPath $t)) {
+            try {
+                if ([IO.Path]::GetFullPath($t).Equals([IO.Path]::GetFullPath($ramMain), [StringComparison]::OrdinalIgnoreCase)) {
+                    $need = $false
+                }
+            } catch {}
         }
     }
     if ($need) {
@@ -349,62 +460,23 @@ function Invoke-RingTrim {
     param([string]$RamDir, [switch]$Force)
     $capBytes = [int64]$CapMB * 1MB
     $total = Get-LogsTotalBytes $RamDir
-    $freeMB = $null
-    $eff = Resolve-EffectiveBackend
-    if ($eff -ne 'Dir' -and (Test-Path -LiteralPath $driveRoot)) {
-        try { $freeMB = [math]::Round((Get-PSDrive -Name $Drive).Free / 1MB, 1) } catch {}
-    } elseif ($eff -eq 'Dir' -and (Test-Path -LiteralPath $RamDir)) {
-        try {
-            $driveLetter = ([IO.Path]::GetPathRoot($RamDir)).TrimEnd('\').TrimEnd(':')
-            if ($driveLetter.Length -eq 1) {
-                $freeMB = [math]::Round((Get-PSDrive -Name $driveLetter).Free / 1MB, 1)
-            }
-        } catch {}
-    }
-
-    $over = ($total -gt $capBytes) -or ($null -ne $freeMB -and $freeMB -lt 3)
+    $over = ($total -gt $capBytes)
     if (-not $over -and -not $Force) {
-        return @{ trimmed = $false; totalMB = [math]::Round($total / 1MB, 2); freeMB = $freeMB }
+        return @{ trimmed = $false; totalMB = [math]::Round($total / 1MB, 2) }
     }
-
-    Write-Host ("Ring: total={0:N2} MB cap={1} MB free={2} — wipe" -f ($total / 1MB), $CapMB, $freeMB) -ForegroundColor Yellow
+    Write-Host ("Ring: total={0:N2} MB cap={1} — wipe" -f ($total / 1MB), $CapMB)
     $alive = Test-CodexRunning
-    $targets = @(Get-LogFiles $RamDir)
-
-    foreach ($f in @($targets)) {
+    foreach ($f in @(Get-LogFiles $RamDir)) {
         if ($f.Name -match '-wal$|-shm$') {
-            try {
-                Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
-                Write-Host "  removed $($f.Name)"
-            } catch {
-                Write-Host "  locked $($f.Name)" -ForegroundColor DarkYellow
-            }
+            Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue
         }
     }
-
-    $total2 = Get-LogsTotalBytes $RamDir
-    if (($total2 -gt $capBytes -or $Force) -and -not $alive) {
+    if (-not $alive) {
         foreach ($m in @(Get-LogFiles $RamDir | Where-Object { $_.Name -notmatch '-wal|-shm' })) {
-            try {
-                New-EmptySqliteFile $m.FullName
-                Write-Host "  reset $($m.Name)"
-            } catch {
-                Write-Host "  reset fail $($m.Name): $_" -ForegroundColor Red
-            }
+            New-EmptySqliteFile $m.FullName
         }
-        Get-LogFiles $RamDir | Where-Object { $_.Name -match '-wal$|-shm$' } | ForEach-Object {
-            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-        }
-    } elseif ($total2 -gt $capBytes -and $alive) {
-        Write-Host '  Codex running: partial trim only (wal/shm).' -ForegroundColor DarkYellow
     }
-
-    return @{
-        trimmed = $true
-        totalMB = [math]::Round((Get-LogsTotalBytes $RamDir) / 1MB, 2)
-        freeMB  = $freeMB
-        codex   = $alive
-    }
+    return @{ trimmed = $true; totalMB = [math]::Round((Get-LogsTotalBytes $RamDir) / 1MB, 2) }
 }
 
 function Install-StartupTask {
@@ -412,16 +484,22 @@ function Install-StartupTask {
     if (-not $pwsh) { $pwsh = 'pwsh.exe' }
     $arg = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($script:SelfPath)`" -Ensure"
     $action = New-ScheduledTaskAction -Execute $pwsh -Argument $arg
-    # No delay: race with early Codex. Launcher also -Ensure; task is belt-and-suspenders.
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
     $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($existing) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
-        -Settings $settings -Principal $principal -Description 'ACDF recreate Codex logs RAM store at logon' -Force | Out-Null
-    Write-Host "Startup task registered: $taskName (AtLogOn immediate → -Ensure)" -ForegroundColor Green
+    try {
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+            -Settings $settings -Principal $principal -Description 'ACDF Codex logs RAM Ensure (elevated)' -Force | Out-Null
+        Write-Host "Startup task: $taskName (Highest)"
+    } catch {
+        $principal2 = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+            -Settings $settings -Principal $principal2 -Force | Out-Null
+        Write-Host "Startup task: $taskName (Limited — Ensure may need UAC)"
+    }
 }
 
 function Uninstall-StartupTask {
@@ -429,8 +507,6 @@ function Uninstall-StartupTask {
     if ($existing) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
         Write-Host "Removed task: $taskName"
-    } else {
-        Write-Host "Task $taskName not present"
     }
 }
 
@@ -438,30 +514,20 @@ function Show-Status {
     $eff = $null
     try { $eff = Resolve-EffectiveBackend } catch { $eff = "(none: $($_.Exception.Message))" }
     $ramDir = if ($eff -is [string] -and $eff -notmatch '^\(none') { Get-RamLogsDir $eff } else { '(no backend)' }
-    $os = Get-CimInstance Win32_OperatingSystem
-    Write-Host ("RAM host: {0:N2} GB free / {1:N2} GB total" -f ($os.FreePhysicalMemory / 1MB), ($os.TotalVisibleMemorySize / 1MB)) -ForegroundColor Cyan
-    Write-Host "Backend: $Backend -> effective $eff | SizeMB=$SizeMB CapMB=$CapMB"
+    Write-Host "Backend: $Backend -> $eff | SizeMB=$SizeMB CapMB=$CapMB"
+    Write-Host "Admin: $(Test-IsAdmin) | Drive ${Drive}: $(Test-Path $driveRoot)"
     Write-Host "CodexHome: $CodexHome | running=$(Test-CodexRunning)"
-    Write-Host "prefs: $(Test-Path -LiteralPath $prefsPath) | marker: $(Test-Path -LiteralPath $marker)"
-    $ready = $false
-    try { if ($eff -is [string] -and $eff -notmatch '^\(none') { $ready = Test-StoreReady $eff } } catch {}
-    Write-Host "store ready: $ready | ramDir: $ramDir"
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    Write-Host "startup task ${taskName}: $(if ($task) { $task.State } else { 'missing' })"
-    if ($eff -eq 'OSFMount' -or $eff -eq 'ImDisk') {
-        Write-Host "Drive ${Drive}: exists=$(Test-Path -LiteralPath $driveRoot)"
+    Write-Host "prefs: $(Test-Path $prefsPath) | marker: $(Test-Path $marker)"
+    Write-Host "ramDir: $ramDir"
+    if (Test-Path $osfDetail) {
+        Write-Host '--- last OSFMount detail (tail) ---'
+        Get-Content $osfDetail -Tail 15 -ErrorAction SilentlyContinue
     }
-    if ($ramDir -ne '(no backend)' -and (Test-Path -LiteralPath $ramDir)) {
-        Write-Host ("RAM logs bytes: {0:N2} MB" -f ((Get-LogsTotalBytes $ramDir) / 1MB))
-    }
-    Write-Host 'logs_* CodexHome:'
+    Write-Host 'logs_* :'
     foreach ($f in (Get-LogFiles $CodexHome)) {
         $t = Get-LinkTarget $f.FullName
         $link = if ($t) { " -> $t" } else { '' }
         Write-Host ("  {0}  {1:N2} MB{2}" -f $f.Name, ($f.Length / 1MB), $link)
-    }
-    if ("$eff" -eq 'Dir') {
-        Write-Host 'Dir = 仍写 SSD，不能防 TBW。' -ForegroundColor Red
     }
 }
 
@@ -471,74 +537,43 @@ function Enable-RamLogs {
     Ensure-Store -EffBackend $eff
     $ramDir = Get-RamLogsDir $eff
     New-Item -ItemType Directory -Path $ramDir -Force | Out-Null
-
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $bk = Join-Path $BackupRoot "ram-enable-$stamp"
     New-Item -ItemType Directory -Path $bk -Force | Out-Null
-
     $null = Link-MainLogs -RamDir $ramDir -SeedFromSsd -BackupDir $bk
     $null = Invoke-RingTrim -RamDir $ramDir
     Save-RamPrefs -EffBackend $eff -RamDir $ramDir
     Write-Marker -EffBackend $eff -RamDir $ramDir -Backup $bk
-    Write-Host "Enabled backend=$eff CapMB=$CapMB backup=$bk" -ForegroundColor Green
+    Write-Host "Enabled backend=$eff drive=$Drive CapMB=$CapMB backup=$bk"
     if ($InstallStartup) { Install-StartupTask }
-    else { Write-Host 'Tip: -InstallStartup for reboot auto -Ensure' }
-}
-
-function Test-PlainSsdLogs {
-    foreach ($f in (Get-LogFiles $CodexHome)) {
-        if (-not ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            if ($f.Name -notmatch '-wal$|-shm$') { return $true }
-        }
-    }
-    return $false
 }
 
 function Ensure-RamLogs {
-    # Idempotent: logon task + launcher. If Codex already open on plain SSD files, cannot re-link until exit.
     $eff = Resolve-EffectiveBackend
-    Write-Host "Ensure backend=$eff ..." -ForegroundColor Cyan
+    Write-Host "Ensure backend=$eff ..."
     try {
         Ensure-Store -EffBackend $eff
     } catch {
-        Write-Warning "Ensure store failed: $_"
+        Write-Warning "Ensure store: $_"
         throw
     }
     $ramDir = Get-RamLogsDir $eff
     New-Item -ItemType Directory -Path $ramDir -Force | Out-Null
-
-    $alive = Test-CodexRunning
-    $plain = Test-PlainSsdLogs
-
-    if ($alive -and $plain) {
-        Write-Warning @"
-Codex is already running with plain logs on SSD (opened before Ensure).
-Cannot move/relink while handles are open — this session still wears the SSD.
-Next start: use tools\codex-acdf.ps1 (Ensure runs first), or close Codex and re-run -Ensure.
-"@
-        foreach ($f in (Get-LogFiles $CodexHome)) {
-            $t = Get-LinkTarget $f.FullName
-            if ($t -and -not (Test-Path -LiteralPath $t)) {
-                try { New-EmptySqliteFile $t } catch {}
-            }
-        }
-    } elseif ($alive) {
+    if (Test-CodexRunning) {
         foreach ($f in (Get-LogFiles $CodexHome)) {
             $t = Get-LinkTarget $f.FullName
             if ($t -and -not (Test-Path -LiteralPath $t)) {
                 New-EmptySqliteFile $t
-                Write-Host "Recreated missing target $t"
             }
         }
-        Write-Host 'Codex running: links OK or targets fixed; skipped re-link.'
+        Write-Host 'Codex running: skipped full re-link'
     } else {
         $null = Link-MainLogs -RamDir $ramDir -SeedFromSsd
     }
-
     Save-RamPrefs -EffBackend $eff -RamDir $ramDir
     Write-Marker -EffBackend $eff -RamDir $ramDir
     $null = Invoke-RingTrim -RamDir $ramDir
-    Write-Host 'Ensure complete.' -ForegroundColor Green
+    Write-Host 'Ensure complete.'
 }
 
 function Disable-RamLogs {
@@ -556,17 +591,9 @@ function Disable-RamLogs {
             Write-Host "Removed link $($f.Name)"
         }
     }
-    if (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
-    if (Test-Path -LiteralPath $prefsPath) {
-        # keep prefs for backend settings but mark disabled
-        try {
-            $j = Get-Content $prefsPath -Raw | ConvertFrom-Json
-            $j | Add-Member -NotePropertyName enabled -NotePropertyValue $false -Force
-            $j | ConvertTo-Json | Set-Content $prefsPath -Encoding utf8
-        } catch {}
-    }
+    if (Test-Path $marker) { Remove-Item $marker -Force }
     if ($UninstallStartup) { Uninstall-StartupTask }
-    Write-Host 'Disabled RAM logs mode.' -ForegroundColor Green
+    Write-Host 'Disabled RAM logs mode.'
 }
 
 # ---- dispatch ----
@@ -583,13 +610,13 @@ if ($Status) { Show-Status }
 
 if ($TryCreateRamDisk) {
     $eff = Resolve-EffectiveBackend
-    if ($eff -eq 'Dir') { throw 'TryCreateRamDisk needs ImDisk/OSFMount. Install PassMark.OSFMount or use -Backend Dir -Enable.' }
+    if ($eff -eq 'Dir') { throw 'TryCreateRamDisk needs OSFMount/ImDisk' }
     Ensure-Store -EffBackend $eff
+    Write-Host "Drive ready: $(Test-Path $driveRoot)"
 }
 
 if ($Enable) { Enable-RamLogs }
 elseif ($InstallStartup -and -not $Enable) {
-    # prefs-only startup install
     $eff = Resolve-EffectiveBackend
     Save-RamPrefs -EffBackend $eff -RamDir (Get-RamLogsDir $eff)
     Install-StartupTask
@@ -599,20 +626,15 @@ if ($Ensure) { Ensure-RamLogs }
 
 if ($RingOnce) {
     $eff = Resolve-EffectiveBackend
-    $ramDir = Get-RamLogsDir $eff
-    $r = Invoke-RingTrim -RamDir $ramDir
-    if (-not $r.trimmed) {
-        Write-Host ("Under cap ({0} MB <= {1})." -f $r.totalMB, $CapMB)
-    }
+    $null = Invoke-RingTrim -RamDir (Get-RamLogsDir $eff)
 }
 
 if ($Watch) {
     $eff = Resolve-EffectiveBackend
     $ramDir = Get-RamLogsDir $eff
-    Write-Host "Watch every ${WatchSec}s CapMB=$CapMB Ctrl+C stop" -ForegroundColor Cyan
     while ($true) {
         $r = Invoke-RingTrim -RamDir $ramDir
-        Write-Host ("[{0}] ~{1} MB free={2} trimmed={3}" -f (Get-Date -Format 'HH:mm:ss'), $r.totalMB, $r.freeMB, $r.trimmed)
+        Write-Host ("[{0}] ~{1} MB trimmed={2}" -f (Get-Date -Format 'HH:mm:ss'), $r.totalMB, $r.trimmed)
         Start-Sleep -Seconds $WatchSec
     }
 }

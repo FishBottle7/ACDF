@@ -159,7 +159,7 @@ fn run() -> Result<()> {
                  ping | status | reload-config\n\
                  whitelist list|add NAME|remove NAME|reload\n\n\
                  Daemon: disk-watch-daemon (IPC {IPC_ADDR})\n\
-                 No process kill. Codex shield only via GUI confirm."
+                  No process kill. No codex hard shield."
             );
         }
         other => anyhow::bail!("unknown: {other}"),

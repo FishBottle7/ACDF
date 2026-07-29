@@ -14,11 +14,6 @@ pub enum Request {
     Status,
     Rank,
     RankReset,
-    /// Restore logs so Codex can start (auto-guard / launcher).
-    CodexUnlock,
-    /// Hard-shield logs now (auto-guard after exit / launcher).
-    CodexLock,
-    SetCodexAutoGuard { enabled: bool },
     /// GUI one-click: run tools/deploy-codex-protect.ps1 (logs RAM + PATH shim).
     DeployCodexProtect { undo: bool },
     GetConfig,
@@ -130,8 +125,6 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub top_readers: Vec<TopProc>,
     #[serde(default)]
-    pub codex_auto_guard: bool,
-    #[serde(default)]
     pub codex_logs_ram: bool,
     /// "OSFMount" | "ImDisk" | "" if none installed
     #[serde(default)]
@@ -141,9 +134,7 @@ pub struct StatusSnapshot {
     pub ram_drive_ready: bool,
     #[serde(default)]
     pub codex_running: bool,
-    #[serde(default)]
-    pub codex_shielded: bool,
-    /// Experimental ETW disk probe enabled in config.
+    /// ETW disk probe enabled in config.
     #[serde(default)]
     pub etw_disk: bool,
     /// ETW session actually running.

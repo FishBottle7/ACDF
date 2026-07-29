@@ -1,5 +1,5 @@
 # ACDF one-click: REAL RAM disk for logs_* only + login Ensure + PATH codex shim.
-# Default: install OSFMount via winget if missing, create 50MB RAM volume, link logs_*.
+# Default: install OSFMount via winget if missing, create 256MB RAM volume, link logs_*.
 # Dir backend is TEST-ONLY (-AllowDir). Without RAM, deploy FAILS (no fake "success" on SSD).
 #
 #   pwsh -File tools\deploy-codex-protect.ps1
@@ -15,18 +15,103 @@ param(
     [switch]$SkipShortcuts,
     [switch]$SkipWingetInstall,
     [switch]$AllowDir,
-    [int]$SizeMB = 50,
-    [int]$CapMB = 40
+    # Already elevated (internal); do not re-prompt UAC
+    [switch]$Elevated,
+    [int]$SizeMB = 512,
+    [int]$CapMB = 400
 )
 
+try {
+    if (Get-Variable PSStyle -ErrorAction SilentlyContinue) {
+        $PSStyle.OutputRendering = 'PlainText'
+    }
+} catch {}
+$env:NO_COLOR = '1'
+try {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+    $OutputEncoding = [Console]::OutputEncoding
+} catch {}
+
 $ErrorActionPreference = 'Stop'
-$root = Split-Path $PSScriptRoot -Parent
-if (-not (Test-Path (Join-Path $root 'tools\codex-logs-ram.ps1'))) {
-    $root = $PSScriptRoot  # tools-only layout fallback
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = [Security.Principal.WindowsPrincipal]::new($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
+
+# Self-elevate once for RAM disk (nested UAC from helper often fails silently)
+if (-not $Status -and -not $Elevated -and -not $SkipRam -and -not $AllowDir -and -not (Test-IsAdmin)) {
+    $self = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
+    $argList = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $self, '-Elevated'
+    )
+    if ($Undo) { $argList += '-Undo' }
+    if ($SkipPath) { $argList += '-SkipPath' }
+    if ($SkipShortcuts) { $argList += '-SkipShortcuts' }
+    if ($SkipWingetInstall) { $argList += '-SkipWingetInstall' }
+    if ($AllowDir) { $argList += '-AllowDir' }
+    $argList += @('-SizeMB', "$SizeMB", '-CapMB', "$CapMB")
+    $outLog = Join-Path $env:TEMP ("acdf-deploy-elev-" + [guid]::NewGuid().ToString('n') + ".log")
+    $codeFile = Join-Path $env:TEMP ("acdf-deploy-elev-" + [guid]::NewGuid().ToString('n') + ".code")
+    # Wrapper so we always capture exit code + output even if child is elevated
+    $wrap = Join-Path $env:TEMP ("acdf-deploy-elev-" + [guid]::NewGuid().ToString('n') + ".ps1")
+    $argLine = ($argList | ForEach-Object {
+        if ($_ -match '\s') { '"{0}"' -f ($_ -replace '"', '`"') } else { $_ }
+    }) -join ' '
+    @"
+`$ErrorActionPreference = 'Continue'
+try {
+  & pwsh $argLine *>&1 | Tee-Object -FilePath '$($outLog.Replace("'","''"))'
+  `$c = if (`$LASTEXITCODE) { [int]`$LASTEXITCODE } else { 0 }
+} catch {
+  `$_ | Out-File '$($outLog.Replace("'","''"))' -Append -Encoding utf8
+  `$c = 1
+}
+Set-Content -LiteralPath '$($codeFile.Replace("'","''"))' -Value `$c -Encoding ascii
+"@ | Set-Content -LiteralPath $wrap -Encoding utf8
+    Write-Host 'UAC: 需要管理员权限创建 OSFMount 内存盘，请点「是」...'
+    try {
+        $p = Start-Process -FilePath 'pwsh.exe' -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wrap
+        ) -Verb RunAs -Wait -PassThru
+        $code = 1
+        if (Test-Path -LiteralPath $codeFile) {
+            $code = [int]((Get-Content -LiteralPath $codeFile -Raw).Trim())
+        } elseif ($p -and $null -ne $p.ExitCode) {
+            $code = [int]$p.ExitCode
+        }
+        if (Test-Path -LiteralPath $outLog) {
+            Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+        }
+        if ($code -ne 0) {
+            Write-Host "Elevated deploy failed (exit $code). If you clicked No on UAC, click Yes next time."
+        }
+        exit $code
+    } finally {
+        Remove-Item -LiteralPath $wrap, $codeFile, $outLog -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$root = Split-Path $PSScriptRoot -Parent
 $tools = Join-Path $root 'tools'
+# Layouts:
+#   DiskWatch/tools/*.ps1
+#   release/tools/*.ps1
+#   release/*.ps1 (flat)
+if (-not (Test-Path (Join-Path $tools 'codex-logs-ram.ps1'))) {
+    if (Test-Path (Join-Path $PSScriptRoot 'codex-logs-ram.ps1')) {
+        $tools = $PSScriptRoot
+        $root = $PSScriptRoot
+    } elseif (Test-Path (Join-Path $root 'codex-logs-ram.ps1')) {
+        $tools = $root
+    }
+}
 $ramScript = Join-Path $tools 'codex-logs-ram.ps1'
 $launcher = Join-Path $tools 'codex-acdf.ps1'
+if (-not (Test-Path $launcher)) {
+    $launcher = Join-Path $PSScriptRoot 'codex-acdf.ps1'
+}
 $binDir = Join-Path $env:LOCALAPPDATA 'ACDF\bin'
 $shimCmd = Join-Path $binDir 'codex.cmd'
 $shimPs1 = Join-Path $binDir 'codex.ps1'
@@ -34,9 +119,12 @@ $cfgPath = Join-Path $env:LOCALAPPDATA 'ACDF\config.json'
 $logPath = Join-Path $env:LOCALAPPDATA 'ACDF\deploy-codex-protect.log'
 
 function Log([string]$m) {
-    $line = "[{0}] {1}" -f (Get-Date -Format 'o'), $m
+    # strip VT/ANSI so GUI does not show garbled [31;1m...
+    $clean = [regex]::Replace([string]$m, '\x1B\[[0-9;]*[A-Za-z]', '')
+    $clean = [regex]::Replace($clean, '\[[\d;]*m', '')
+    $line = "[{0}] {1}" -f (Get-Date -Format 'o'), $clean
     Add-Content -LiteralPath $logPath -Value $line -Encoding utf8 -ErrorAction SilentlyContinue
-    Write-Host $m
+    Write-Host $clean
 }
 
 function Ensure-Parent([string]$path) {
@@ -247,16 +335,24 @@ function Deploy {
             if ($AllowDir) { $backend = 'Dir' }
             else { throw 'No RAM disk backend after install attempt.' }
         }
-        Log "Enable logs on REAL backend=$backend SizeMB=$SizeMB ..."
-        $args = @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ramScript,
-            '-Enable', '-InstallStartup',
-            '-Backend', $backend,
-            '-SizeMB', "$SizeMB", '-CapMB', "$CapMB"
-        )
-        & pwsh @args
+        if ($SizeMB -lt 512 -and $backend -eq 'OSFMount') {
+            Log "SizeMB=$SizeMB raised to 512 for OSFMount format reliability"
+            $SizeMB = 512
+            if ($CapMB -ge $SizeMB) { $CapMB = 400 }
+        }
+        Log "Admin=$(Test-IsAdmin) Enable backend=$backend SizeMB=$SizeMB ..."
+        # Already elevated at deploy level when needed — ram script should not nest UAC again
+        $out = & pwsh -NoProfile -ExecutionPolicy Bypass -File $ramScript `
+            -Enable -InstallStartup -Backend $backend -SizeMB $SizeMB -CapMB $CapMB 2>&1 |
+            ForEach-Object { "$_" }
+        $out | ForEach-Object { Log $_ }
         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
-            throw "codex-logs-ram failed exit $LASTEXITCODE — often need Admin to create RAM volume"
+            $detail = Join-Path $env:LOCALAPPDATA 'ACDF\osf-mount-detail.log'
+            $extra = ''
+            if (Test-Path $detail) {
+                $extra = "`n--- osf-mount-detail.log ---`n" + ((Get-Content $detail -Raw))
+            }
+            throw ("RAM disk setup failed (exit {0}).{1}`n{2}" -f $LASTEXITCODE, $extra, (($out | Select-Object -Last 15) -join "`n"))
         }
         $ramOk = ($backend -ne 'Dir')
         Log "logs Enable OK backend=$backend ramOk=$ramOk"

@@ -15,7 +15,7 @@ pub struct TickOutcome {
     pub avg_write_bps: f64,
     pub avg_read_bps: f64,
     pub avg_write_iops: f64,
-    /// Wall-clock seconds the condition was held (at least sustain_sec).
+    /// Wall-clock seconds actually held when the alert fired (rounded).
     pub duration_sec: u32,
     pub tops: Vec<ProcessIo>,
     pub suppressed: bool,
@@ -80,7 +80,6 @@ impl AlertState {
                 .first_write
                 .map(|t| (now - t).num_milliseconds().max(0) as u64)
                 .unwrap_or(0);
-            let held_sec = (held_ms / 1000) as u32;
             let cooled = self
                 .last_write_alert
                 .map(|t| (now - t).num_seconds() as u32 > cfg.cooldown_sec)
@@ -97,12 +96,14 @@ impl AlertState {
                     !tops_write.is_empty() && tops_write.iter().all(|p| wl.contains(&p.name));
                 self.last_write_alert = Some(now);
                 self.first_write = None; // require re-hold after alert
+                // Real hold time (seconds, rounded); never invent ≥ sustain.
+                let dur = ((held_ms + 500) / 1000).max(1) as u32;
                 out.push(TickOutcome {
                     kind: AlertKind::Write,
                     avg_write_bps: avg_w,
                     avg_read_bps: avg_r_for_w,
                     avg_write_iops: avg_i,
-                    duration_sec: held_sec.max(w_sustain),
+                    duration_sec: dur,
                     tops: if suppressed {
                         tops_write.to_vec()
                     } else {
@@ -133,7 +134,6 @@ impl AlertState {
                 .first_read
                 .map(|t| (now - t).num_milliseconds().max(0) as u64)
                 .unwrap_or(0);
-            let held_sec = (held_ms / 1000) as u32;
             let cooled = self
                 .last_read_alert
                 .map(|t| (now - t).num_seconds() as u32 > cfg.cooldown_sec)
@@ -149,12 +149,13 @@ impl AlertState {
                     !tops_read.is_empty() && tops_read.iter().all(|p| wl.contains(&p.name));
                 self.last_read_alert = Some(now);
                 self.first_read = None;
+                let dur = ((held_ms + 500) / 1000).max(1) as u32;
                 out.push(TickOutcome {
                     kind: AlertKind::Read,
                     avg_write_bps: avg_w2,
                     avg_read_bps: avg_r,
                     avg_write_iops: 0.0,
-                    duration_sec: held_sec.max(r_sustain),
+                    duration_sec: dur,
                     tops: if suppressed {
                         tops_read.to_vec()
                     } else {

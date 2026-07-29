@@ -1,12 +1,12 @@
 //! ACDF daemon (Anti Codex Disk Fxxk) — sampler + loopback IPC.
-//! Security: no process kill; no auto codex shield.
+//! Security: no process kill; no log hard-shield.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use anyhow::{Context, Result};
 use disk_watch_core::{
-    codex_is_shielded, codex_list_candidates, codex_process_running, codex_restore_latest,
-    codex_should_skip_hard_shield,
-    codex_shield, AlertKind, AlertState, Config, EtwDiskProbe, RankStore, Request, Response,
-    Sampler, StatusSnapshot, TopProc, Whitelist, IPC_ADDR, MUTEX_NAME,
+    codex_has_logs_reparse, codex_is_logs_ram_mode, codex_process_running, AlertKind, AlertState,
+    Config, EtwDiskProbe, RankStore, Request, Response, Sampler, StatusSnapshot, TopProc,
+    Whitelist, IPC_ADDR, MUTEX_NAME,
 };
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -141,9 +141,68 @@ fn find_deploy_script() -> Option<std::path::PathBuf> {
     cands.into_iter().find(|p| p.is_file())
 }
 
+fn strip_ansi(s: &str) -> String {
+    // CSI ... cmd  and bare [31;1m style from PowerShell
+    let re_csi = regex_lite_csi(s);
+    let re_bracket = {
+        let mut out = String::with_capacity(re_csi.len());
+        let bytes = re_csi.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'[' {
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'm' {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    };
+    re_bracket
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\r' || *c == '\t' || !c.is_control())
+        .collect()
+}
+
+fn regex_lite_csi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if b.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn decode_console_bytes(bytes: &[u8]) -> String {
+    // Prefer UTF-8 (deploy scripts set OutputEncoding). Fall back lossy.
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
     let script = find_deploy_script().ok_or_else(|| {
-        "deploy-codex-protect.ps1 not found (build from DiskWatch tree or copy tools/)".to_string()
+        "找不到 deploy-codex-protect.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string()
     })?;
     let pwsh = which_pwsh();
     let mut cmd = std::process::Command::new(&pwsh);
@@ -155,37 +214,77 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
     if undo {
         cmd.arg("-Undo");
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("spawn pwsh: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let tail = format!("{stdout}\n{stderr}");
-    let brief: String = tail
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("NO_COLOR", "1");
+    let out = cmd.output().map_err(|e| format!("无法启动 pwsh: {e}"))?;
+    let stdout = decode_console_bytes(&out.stdout);
+    let stderr = decode_console_bytes(&out.stderr);
+    let raw = strip_ansi(&format!("{stdout}\n{stderr}"));
+
+    // Drop only pure VT junk / empty; keep full story for GUI
+    let noise = [
+        "physical disk number",
+        "automatically used",
+        "this option is ignored",
+        "unused physical disk",
+    ];
+    let full: String = raw
         .lines()
-        .rev()
+        .map(str::trim_end)
         .filter(|l| !l.trim().is_empty())
-        .take(8)
+        .filter(|l| !noise.iter().any(|n| l.contains(n)))
         .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(" | ");
+        .join("\n");
+
+    // Always persist last deploy output for debugging
+    let log_path = {
+        let p = disk_watch_core::data_dir().join("last-deploy.log");
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let header = format!(
+            "=== {} undo={} exit={:?} ===\n",
+            chrono::Local::now().to_rfc3339(),
+            undo,
+            out.status.code()
+        );
+        let _ = std::fs::write(&p, format!("{header}{full}\n"));
+        p
+    };
+    let log_hint = format!("完整日志: {}", log_path.display());
+
     if out.status.success() {
-        Ok(if brief.is_empty() {
-            if undo {
-                "protect undone".into()
+        let summary = full
+            .lines()
+            .rev()
+            .find(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('[')
+            })
+            .unwrap_or(if undo {
+                "防护已撤销"
             } else {
-                "protect deployed".into()
-            }
-        } else {
-            brief.chars().take(500).collect()
-        })
+                "防护已部署"
+            });
+        Ok(format!("{summary}\n{log_hint}"))
     } else {
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".into());
+        // Full text for GUI scroll (cap only extreme dumps)
+        let body = if full.chars().count() > 8000 {
+            let take: String = full.chars().rev().take(6000).collect();
+            let take: String = take.chars().rev().collect();
+            format!("...(前面省略)...\n{take}")
+        } else if full.is_empty() {
+            "(无脚本输出)".into()
+        } else {
+            full
+        };
         Err(format!(
-            "deploy failed ({}): {}",
-            out.status,
-            brief.chars().take(400).collect::<String>()
+            "部署失败 (exit {code})\n{log_hint}\n\n{body}"
         ))
     }
 }
@@ -249,14 +348,13 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             g.status.uptime_sec = g.started.elapsed().as_secs();
             g.status.persist_stats = g.cfg.persist_stats;
             g.status.codex_notify = g.cfg.codex_notify;
-            g.status.codex_auto_guard = g.cfg.codex_auto_guard;
-            g.status.codex_logs_ram =
-                g.cfg.codex_logs_ram || codex_should_skip_hard_shield(&g.cfg.codex_home);
+            g.status.codex_logs_ram = g.cfg.codex_logs_ram
+                || codex_is_logs_ram_mode(&g.cfg.codex_home)
+                || codex_has_logs_reparse(&g.cfg.codex_home);
             let (tool, drive) = detect_ram_tool();
             g.status.ram_tool = tool;
             g.status.ram_drive_ready = drive;
             g.status.codex_running = codex_process_running();
-            g.status.codex_shielded = codex_is_shielded(&g.cfg.codex_home);
             g.status.etw_disk = g.cfg.etw_disk;
             g.status.whitelist = g.wl.list();
             Response::ok_status(g.status.clone())
@@ -266,42 +364,6 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             Ok(()) => Response::ok_msg("rank cleared"),
             Err(e) => Response::err(e.to_string()),
         },
-        Request::CodexUnlock => {
-            let home = g.cfg.codex_home.clone();
-            let bk = g.cfg.data_dir.join("codex-backup");
-            drop(g);
-            match codex_restore_latest(&home, &bk) {
-                Ok(m) => Response::ok_msg(m),
-                Err(e) => Response::err(e.to_string()),
-            }
-        }
-        Request::CodexLock => {
-            let home = g.cfg.codex_home.clone();
-            if codex_should_skip_hard_shield(&home) {
-                return Response::ok_msg("skip lock: logs on RAM/store (codex_logs_ram)");
-            }
-            let bk = g.cfg.data_dir.join("codex-backup");
-            let files = codex_list_candidates(&home);
-            drop(g);
-            if files.is_empty() {
-                return Response::ok_msg("already locked or no logs");
-            }
-            match codex_shield(&home, &bk, &files) {
-                Ok(d) => Response::ok_msg(format!("locked {} items", d.len())),
-                Err(e) => Response::err(e.to_string()),
-            }
-        }
-        Request::SetCodexAutoGuard { enabled } => {
-            g.cfg.codex_auto_guard = enabled;
-            match g.cfg.save() {
-                Ok(()) => Response::ok_msg(if enabled {
-                    "codex_auto_guard on"
-                } else {
-                    "codex_auto_guard off"
-                }),
-                Err(e) => Response::err(e.to_string()),
-            }
-        }
         Request::GetConfig => Response::ok_config(g.cfg.clone()),
         Request::SaveConfig { mut config } => {
             // Keep runtime data_dir unless user explicitly changed it to non-empty
@@ -316,7 +378,6 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
                     g.cfg = config;
                     g.status.persist_stats = g.cfg.persist_stats;
                     g.status.codex_notify = g.cfg.codex_notify;
-                    g.status.codex_auto_guard = g.cfg.codex_auto_guard;
                     g.status.codex_logs_ram = g.cfg.codex_logs_ram;
                     g.status.etw_disk = g.cfg.etw_disk;
                     let extra = if etw_changed {
@@ -333,13 +394,13 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             drop(g);
             match run_deploy_codex_protect(undo) {
                 Ok(msg) => {
-                    // reload flags from config/marker
                     if let Ok(mut gg) = shared.lock() {
                         if let Ok(c) = Config::load() {
                             gg.cfg = c;
                         }
                         gg.cfg.codex_logs_ram = if undo {
-                            codex_should_skip_hard_shield(&gg.cfg.codex_home)
+                            codex_is_logs_ram_mode(&gg.cfg.codex_home)
+                                || codex_has_logs_reparse(&gg.cfg.codex_home)
                         } else {
                             true
                         };
@@ -537,9 +598,6 @@ fn main() -> Result<()> {
     let mut last_wl = Instant::now();
     let mut last_codex = Instant::now();
     let mut last_codex_names: Vec<String> = Vec::new();
-    let mut last_codex_alive = codex_process_running();
-    let mut codex_gone_since: Option<Instant> = None;
-    let mut last_guard_tick = Instant::now() - Duration::from_secs(10);
 
     info!("sampling loop");
     loop {
@@ -724,13 +782,13 @@ fn main() -> Result<()> {
                             AlertKind::Read => "扫盘",
                         };
                         let body = format!(
-                            "{:.1} MB/s · 已持续 ≥{}s\n{top_s}",
+                            "{:.1} MB/s · 持续 {}s\n{top_s}",
                             if o.kind == AlertKind::Write {
                                 o.avg_write_bps
                             } else {
                                 o.avg_read_bps
                             } / (1024.0 * 1024.0),
-                            o.duration_sec.max(1)
+                            o.duration_sec
                         );
                         // 加白 + 杀进程(PID+进程名, handler 会二次校验)
                         let self_pid = std::process::id();
@@ -783,95 +841,16 @@ fn main() -> Result<()> {
         {
             let g = shared.lock().unwrap();
             let notify = g.cfg.codex_notify;
-            let auto_guard = g.cfg.codex_auto_guard;
-            let grace = g.cfg.codex_guard_grace_sec.max(2) as u64;
             let period = g.cfg.codex_scan_period_sec as u64;
             let home = g.cfg.codex_home.clone();
-            let bk = g.cfg.data_dir.join("codex-backup");
-            let skip_hard = g.cfg.codex_logs_ram || codex_should_skip_hard_shield(&home);
             drop(g);
-
-            // Auto guard: process up → unlock; process down (grace) → hard lock
-            // When logs RAM/store mode is on, never hard-shield (would break symlinks).
-            if auto_guard && last_guard_tick.elapsed() >= Duration::from_millis(800) {
-                last_guard_tick = Instant::now();
-                let alive = codex_process_running();
-                if alive && !last_codex_alive {
-                    codex_gone_since = None;
-                    if codex_is_shielded(&home) {
-                        match codex_restore_latest(&home, &bk) {
-                            Ok(m) => {
-                                append_log(&log_path, "codex", &format!("auto unlock: {m}"));
-                                info!("codex auto unlock");
-                            }
-                            Err(e) => {
-                                append_log(&log_path, "ERR", &format!("auto unlock: {e}"));
-                            }
-                        }
-                    }
-                } else if !alive && last_codex_alive {
-                    codex_gone_since = Some(Instant::now());
-                } else if !alive {
-                    if let Some(t0) = codex_gone_since {
-                        if t0.elapsed() >= Duration::from_secs(grace) {
-                            if skip_hard {
-                                append_log(
-                                    &log_path,
-                                    "codex",
-                                    "auto lock skipped (logs RAM/store mode)",
-                                );
-                            } else {
-                                let files = codex_list_candidates(&home);
-                                if !files.is_empty() {
-                                    match codex_shield(&home, &bk, &files) {
-                                        Ok(d) => {
-                                            append_log(
-                                                &log_path,
-                                                "codex",
-                                                &format!("auto lock after exit: {} items", d.len()),
-                                            );
-                                            info!("codex auto lock");
-                                            try_toast(
-                                                "Codex 日志已屏蔽",
-                                                "进程已退出，logs_* 目录占位防写",
-                                                &[],
-                                                &[],
-                                            );
-                                        }
-                                        Err(e) => {
-                                            append_log(
-                                                &log_path,
-                                                "ERR",
-                                                &format!("auto lock: {e}"),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            codex_gone_since = None;
-                        }
-                    } else if !codex_is_shielded(&home) && !codex_list_candidates(&home).is_empty()
-                    {
-                        // Idle with real logs: optional arm after boot (only if never saw codex this run)
-                        // Skip aggressive lock on first boot — wait until codex ran once.
-                    }
-                }
-                if alive {
-                    codex_gone_since = None;
-                }
-                last_codex_alive = alive;
-            }
 
             if notify && last_codex.elapsed() >= Duration::from_secs(period.max(30)) {
                 last_codex = Instant::now();
                 let found = scan_codex_logs(&home);
                 if !found.is_empty() && found != last_codex_names {
                     last_codex_names = found.clone();
-                    let msg = if auto_guard {
-                        format!("检测到: {} — 自动守卫已开，退出后会屏蔽", found.join(", "))
-                    } else {
-                        format!("检测到: {} — 请在 GUI 确认后屏蔽", found.join(", "))
-                    };
+                    let msg = format!("检测到 logs: {}（仅提示，不屏蔽）", found.join(", "));
                     append_log(&log_path, "codex", &msg);
                     try_toast("codex 写盘文件", &msg, &[], &[]);
                 }

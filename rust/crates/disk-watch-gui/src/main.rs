@@ -14,6 +14,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Background daemon restart / elevate finished.
 struct DaemonJobDone {
@@ -114,24 +116,6 @@ fn find_daemon() -> Option<PathBuf> {
     v.into_iter().find(|p| p.is_file())
 }
 
-/// Repo `tools/enable-etw-autostart.ps1` (permanent Highest logon task).
-fn find_etw_autostart_script() -> Option<PathBuf> {
-    let mut v = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            v.push(d.join("enable-etw-autostart.ps1"));
-            v.push(d.join("tools").join("enable-etw-autostart.ps1"));
-            // release/ → target/ → rust/ → DiskWatch/
-            v.push(d.join("../../../tools/enable-etw-autostart.ps1"));
-            v.push(d.join("../../../../tools/enable-etw-autostart.ps1"));
-        }
-    }
-    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    v.push(m.join("../../../tools/enable-etw-autostart.ps1"));
-    v.push(m.join("../../tools/enable-etw-autostart.ps1"));
-    v.into_iter().find(|p| p.is_file())
-}
-
 fn human_alert(raw: &str) -> (String, String) {
     let kind = if raw.contains("WRITE") {
         "写盘"
@@ -157,7 +141,7 @@ fn human_alert(raw: &str) -> (String, String) {
         }
     }
     if let Some(d) = dur {
-        parts.push(format!("≥{d}s"));
+        parts.push(format!("持续 {d}s"));
     }
     let head = parts.join(" · ");
     let detail = raw
@@ -232,6 +216,7 @@ struct App {
     ask_undeploy_protect: bool,
     deploy_busy: bool,
     codex_note: String,
+    codex_note_err: bool,
     child: Option<Child>,
     cfg: Config,
     /// Editable copy for Settings tab
@@ -254,12 +239,24 @@ struct App {
     /// Persistent rank from daemon (`%LOCALAPPDATA%\ACDF\rank.json`)
     rank: RankSnapshot,
     last_rank_poll: Instant,
+    /// System tray (close window → hide; tray → show / quit). Kept for Drop.
+    #[allow(dead_code)]
+    tray: Option<TrayIcon>,
+    tray_show: MenuItem,
+    tray_quit: MenuItem,
+    /// True only when user chose 退出 from tray (or OS forced quit)
+    exit_requested: bool,
+    /// Window currently hidden to tray
+    hidden_to_tray: bool,
 }
 
 impl Default for App {
     fn default() -> Self {
         let cfg = Config::load().unwrap_or_default();
         let _ = cfg.ensure_dirs();
+        let tray_show = MenuItem::new("显示 ACDF", true, None);
+        let tray_quit = MenuItem::new("退出", true, None);
+        let tray = build_tray(&tray_show, &tray_quit);
         Self {
             status: None,
             err: None,
@@ -271,6 +268,7 @@ impl Default for App {
             ask_undeploy_protect: false,
             deploy_busy: false,
             codex_note: String::new(),
+            codex_note_err: false,
             child: None,
             settings: cfg.clone(),
             settings_dirty: false,
@@ -288,9 +286,143 @@ impl Default for App {
             last_sample_t: None,
             rank: RankSnapshot::default(),
             last_rank_poll: Instant::now() - Duration::from_secs(30),
+            tray,
+            tray_show,
+            tray_quit,
+            exit_requested: false,
+            hidden_to_tray: false,
         }
     }
 }
+
+fn make_tray_icon() -> Option<Icon> {
+    // 32×32 solid accent blue with a simple white “disk” ring — no external asset.
+    const S: u32 = 32;
+    let mut rgba = vec![0u8; (S * S * 4) as usize];
+    let cx = (S as f32 - 1.0) * 0.5;
+    let cy = cx;
+    for y in 0..S {
+        for x in 0..S {
+            let i = ((y * S + x) * 4) as usize;
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            // outer disc
+            if r <= 14.0 {
+                rgba[i] = 37;
+                rgba[i + 1] = 99;
+                rgba[i + 2] = 235;
+                rgba[i + 3] = 255;
+            }
+            // inner ring / hole
+            if r >= 6.0 && r <= 9.5 {
+                rgba[i] = 250;
+                rgba[i + 1] = 250;
+                rgba[i + 2] = 251;
+                rgba[i + 3] = 255;
+            }
+            if r <= 3.5 {
+                rgba[i] = 250;
+                rgba[i + 1] = 250;
+                rgba[i + 2] = 251;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    Icon::from_rgba(rgba, S, S).ok()
+}
+
+fn build_tray(show: &MenuItem, quit: &MenuItem) -> Option<TrayIcon> {
+    let menu = Menu::new();
+    let _ = menu.append(show);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(quit);
+    let mut b = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip(APP_NAME)
+        .with_title(APP_NAME);
+    if let Some(icon) = make_tray_icon() {
+        b = b.with_icon(icon);
+    }
+    b.build().ok()
+}
+
+#[cfg(windows)]
+fn show_user_toast(title: &str, body: &str) {
+    use std::sync::Once;
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+    const AUMID: &str = "ACDF.App";
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let id = HSTRING::from(AUMID);
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(&id);
+        }
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Classes\AppUserModelId\ACDF.App",
+                "/v",
+                "DisplayName",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "ACDF",
+                "/f",
+            ])
+            .creation_flags(0x0800_0000)
+            .output();
+    });
+
+    fn esc(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+    let title = esc(title);
+    let mut lines: Vec<String> = body
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .map(esc)
+        .collect();
+    while lines.len() < 2 {
+        lines.push(String::new());
+    }
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<toast>
+  <visual>
+    <binding template="ToastGeneric">
+      <text>{title}</text>
+      <text>{l0}</text>
+      <text>{l1}</text>
+    </binding>
+  </visual>
+</toast>"#,
+        l0 = lines[0],
+        l1 = lines[1],
+    );
+    let _ = (|| -> windows::core::Result<()> {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(xml))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        let notifier =
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?;
+        notifier.Show(&toast)?;
+        Ok(())
+    })();
+}
+
+#[cfg(not(windows))]
+fn show_user_toast(_title: &str, _body: &str) {}
 
 fn fmt_clock(unix: f64) -> String {
     let secs = unix.floor() as i64;
@@ -363,6 +495,16 @@ impl App {
         if let Some(raw) = &s.last_alert {
             if self.last_raw.as_ref() != Some(raw) {
                 let (head, detail) = human_alert(raw);
+                // User-session toast (elevated daemon often cannot show toasts)
+                let title = if raw.contains("WRITE") {
+                    "高频写盘"
+                } else if raw.contains("READ") {
+                    "扫盘"
+                } else {
+                    "ACDF 告警"
+                };
+                let body = format!("{head}\n{detail}");
+                show_user_toast(title, &body);
                 self.alerts.push_front(AlertRow {
                     head,
                     detail,
@@ -373,6 +515,42 @@ impl App {
                     self.alerts.pop_back();
                 }
                 self.last_raw = Some(raw.clone());
+            }
+        }
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        // Menu clicks
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            if ev.id == self.tray_show.id() {
+                self.hidden_to_tray = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            } else if ev.id == self.tray_quit.id() {
+                self.exit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        // Tray icon click → show
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            match ev {
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                }
+                | TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                } => {
+                    self.hidden_to_tray = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
+                }
+                _ => {}
             }
         }
     }
@@ -669,56 +847,17 @@ impl App {
 
 fn spawn_daemon_process() -> Result<Child, String> {
     let exe = find_daemon().ok_or_else(|| "未找到 acdf-daemon.exe".to_string())?;
-    Command::new(&exe)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(&exe);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("启动失败: {e}"))
-}
-
-fn kill_daemon_processes_silent() {
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
-        terminate_by_exe_name("acdf-daemon.exe");
-        terminate_by_exe_name("disk-watch-daemon.exe");
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
-}
-
-#[cfg(windows)]
-fn terminate_by_exe_name(exe_name: &str) {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return;
-        };
-        let mut pe = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(snap, &mut pe).is_ok() {
-            loop {
-                let raw = pe.szExeFile;
-                let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-                let name = String::from_utf16_lossy(&raw[..len]);
-                if name.eq_ignore_ascii_case(exe_name) {
-                    if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pe.th32ProcessID) {
-                        let _ = TerminateProcess(h, 1);
-                        let _ = CloseHandle(h);
-                    }
-                }
-                if Process32NextW(snap, &mut pe).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
+    cmd.spawn().map_err(|e| format!("启动失败: {e}"))
 }
 
 /// Silent UAC: ShellExecuteW "runas" — no console flash.
@@ -752,15 +891,6 @@ fn shell_execute_runas(file: &Path, args: &str, work_dir: &Path) -> bool {
         );
         ret.0 as isize > 32
     }
-}
-
-#[cfg(windows)]
-fn elevate_daemon_shellexecute() -> bool {
-    let Some(exe) = find_daemon() else {
-        return false;
-    };
-    let dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    shell_execute_runas(&exe, "", dir)
 }
 
 fn find_powershell_host() -> Option<PathBuf> {
@@ -877,12 +1007,19 @@ fn dirs_next_data_local() -> Option<PathBuf> {
 #[cfg(windows)]
 fn run_powershell_script_elevated(script: &Path) -> bool {
     let dir = script.parent().unwrap_or_else(|| Path::new("."));
-    let Some(host) = find_powershell_host() else {
+    // Prefer WindowsPowerShell for runas: -WindowStyle Hidden is reliable.
+    // pwsh sometimes still flashes a console under UAC elevation.
+    let host = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    let host = if host.is_file() {
+        host
+    } else if let Some(h) = find_powershell_host() {
+        h
+    } else {
         return false;
     };
-    // Only -File <absolute path> — avoids arg parsing bugs with multi switches
+    // -WindowStyle Hidden first so console is never shown after UAC.
     let args = format!(
-        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
+        "-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
         script.display()
     );
     shell_execute_runas(&host, &args, dir)
@@ -890,11 +1027,6 @@ fn run_powershell_script_elevated(script: &Path) -> bool {
 
 #[cfg(not(windows))]
 fn run_powershell_script_elevated(_script: &Path) -> bool {
-    false
-}
-
-#[cfg(not(windows))]
-fn elevate_daemon_shellexecute() -> bool {
     false
 }
 
@@ -1235,6 +1367,16 @@ fn plot_time(
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_tray(ctx);
+        // Close (X) → hide to tray; only tray「退出」really quits.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.exit_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hidden_to_tray = true;
+                self.note = "已最小化到托盘 · 右键托盘可退出".into();
+            }
+        }
         self.poll_daemon_job();
         self.poll_protect_job();
         let before = self.hist.len();
@@ -1243,7 +1385,10 @@ impl eframe::App for App {
         if self.status.is_none() && !self.daemon_job_busy {
             self.ensure_daemon_online();
         }
-        let repaint = if self.daemon_job_busy || self.deploy_busy {
+        let repaint = if self.hidden_to_tray {
+            // Still poll daemon while hidden, but slower
+            Duration::from_millis(1000)
+        } else if self.daemon_job_busy || self.deploy_busy {
             Duration::from_millis(300)
         } else {
             Duration::from_millis(self.cfg.sample_period_ms().max(200))
@@ -1838,7 +1983,7 @@ impl App {
                     .color(MUTED),
             );
             ui.label(
-                RichText::new("建盘可能要管理员 / UAC。请先关掉所有 Codex。")
+                RichText::new("建盘会弹 UAC，必须点「是」。请先关掉所有 Codex。")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -1863,7 +2008,45 @@ impl App {
             });
             if !self.codex_note.is_empty() {
                 ui.add_space(12.0);
-                ui.label(RichText::new(&self.codex_note).color(GREEN).size(12.0));
+                let col = if self.codex_note_err { RED } else { GREEN };
+                ui.label(
+                    RichText::new(if self.codex_note_err {
+                        "部署结果（可滚动）· 完整日志 %LOCALAPPDATA%\\ACDF\\last-deploy.log"
+                    } else {
+                        "部署结果"
+                    })
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                let note = self.codex_note.clone();
+                egui::ScrollArea::vertical()
+                    .id_salt("codex_deploy_log")
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&note).size(12.0).color(col).monospace(),
+                            )
+                            .wrap(),
+                        );
+                    });
+                if self.codex_note_err {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if btn(ui, "打开完整日志").clicked() {
+                            let p = self.cfg.data_dir.join("last-deploy.log");
+                            let _ = Command::new("explorer")
+                                .arg(format!("/select,{}", p.to_string_lossy()))
+                                .spawn();
+                        }
+                        if btn(ui, "复制错误").clicked() {
+                            ui.ctx().copy_text(self.codex_note.clone());
+                            self.note = "已复制到剪贴板".into();
+                        }
+                    });
+                }
             }
         });
     }
@@ -1899,7 +2082,6 @@ impl App {
         self.settings.write_sustain_sec = self.settings.write_sustain_sec.max(1);
         self.settings.read_sustain_sec = self.settings.read_sustain_sec.max(1);
         self.settings.cooldown_sec = self.settings.cooldown_sec.max(5);
-        self.settings.codex_guard_grace_sec = self.settings.codex_guard_grace_sec.max(2);
 
         let etw_changed = self.settings.etw_disk != self.cfg.etw_disk;
         let etw_on_but_dead = self.settings.etw_disk
@@ -2098,8 +2280,6 @@ impl App {
                     ui.set_max_width(half);
                     card().show(ui, |ui| {
                         section_title(ui, "功能开关", "保存可重启/弹 UAC");
-                        // Row 1: general flags + codex guard grace (not ETW)
-                        let mut grace = self.settings.codex_guard_grace_sec as f32;
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 14.0;
                             dirty |= ui
@@ -2108,37 +2288,16 @@ impl App {
                                 .changed();
                             dirty |= ui
                                 .checkbox(&mut self.settings.codex_notify, "Codex 提示")
+                                .on_hover_text("仅提示 logs_*，不屏蔽")
                                 .changed();
                             dirty |= ui
                                 .checkbox(&mut self.settings.codex_logs_ram, "logs 防护")
-                                .on_hover_text("Codex 页一键部署")
+                                .on_hover_text("Codex 页一键部署内存盘")
                                 .changed();
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("守卫宽限")
-                                    .size(12.0)
-                                    .color(MUTED),
-                            )
-                            .on_hover_text(
-                                "Codex 进程退出后，等多久再硬屏蔽 logs（与 ETW 无关）",
-                            );
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut grace, 2.0..=60.0)
-                                        .suffix(" s")
-                                        .min_decimals(0),
-                                )
-                                .on_hover_text("自动守卫：Codex 退出后延迟屏蔽")
-                                .changed()
-                            {
-                                self.settings.codex_guard_grace_sec = grace.round() as u32;
-                                dirty = true;
-                            }
                         });
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(6.0);
-                        // Row 2: ETW only
                         ui.horizontal(|ui| {
                             dirty |= ui
                                 .checkbox(
@@ -2238,6 +2397,7 @@ impl App {
             return;
         }
         self.deploy_busy = true;
+        self.codex_note_err = false;
         self.codex_note = if undo {
             "正在撤销防护…".into()
         } else {
@@ -2266,6 +2426,7 @@ impl App {
                 self.deploy_busy = false;
                 match res {
                     Ok(r) if r.ok => {
+                        self.codex_note_err = false;
                         self.codex_note = r.message.unwrap_or_else(|| {
                             if undo {
                                 "已撤销".into()
@@ -2277,11 +2438,13 @@ impl App {
                         let _ = self.cfg.save();
                     }
                     Ok(r) => {
+                        self.codex_note_err = true;
                         self.codex_note = r.error.unwrap_or_else(|| "操作失败".into());
                     }
                     Err(e) => {
+                        self.codex_note_err = true;
                         self.codex_note = format!(
-                            "{e}  （daemon 需在听 17865；部署很慢时请等 UAC，勿连点）"
+                            "{e}\n\n提示: daemon 需在听 17865；部署很慢时请等 UAC，勿连点。\n完整日志: %LOCALAPPDATA%\\ACDF\\last-deploy.log"
                         );
                     }
                 }
@@ -2291,6 +2454,7 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 self.protect_job_rx = None;
                 self.deploy_busy = false;
+                self.codex_note_err = true;
                 self.codex_note = "部署线程异常退出".into();
             }
         }
@@ -2306,9 +2470,9 @@ impl App {
                     ui.set_min_width(420.0);
                     ui.label("只链 logs_*.sqlite 到真内存盘。");
                     ui.label("· 未检测到工具 → winget 安装 OSFMount");
-                    ui.label("· 建 50MB 内存盘（可能要管理员）· 包装 codex");
+                    ui.label("· 建 >=256MB 内存盘（OSFMount 需管理员/UAC）· 包装 codex");
                     ui.label(
-                        RichText::new("请先关掉 Codex。装不上内存盘会失败，不会假装成功。")
+                        RichText::new("请先关掉 Codex。会弹 UAC，需点「是」。失败不会假装成功。")
                             .color(AMBER)
                             .size(12.0),
                     );
