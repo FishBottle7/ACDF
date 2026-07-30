@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const ETW_SESSION_NAME: &str = "ACDF-DiskIO";
+
 #[derive(Debug, Clone, Default)]
 pub struct EtwDiskDelta {
     pub write_bytes: u64,
@@ -47,7 +49,7 @@ pub struct EtwDiskProbe {
     events_total: Arc<AtomicU64>,
     acc: Arc<Mutex<Acc>>,
     err: Arc<Mutex<Option<String>>>,
-    _join: Option<thread::JoinHandle<()>>,
+    join: Option<thread::JoinHandle<()>>,
 }
 
 impl EtwDiskProbe {
@@ -100,7 +102,9 @@ impl EtwDiskProbe {
 impl Drop for EtwDiskProbe {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(80));
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 
@@ -128,72 +132,88 @@ fn start_windows() -> Result<EtwDiskProbe, String> {
     let join = thread::Builder::new()
         .name("acdf-etw-disk".into())
         .spawn(move || {
-            let acc_cb = Arc::clone(&acc_t);
-            let events_cb = Arc::clone(&events_t);
-            let callback = move |record: &EventRecord, schema_locator: &SchemaLocator| {
-                // Classic DiskIo complete: 10=Read, 11=Write
-                let op = record.opcode();
-                if op != 10 && op != 11 {
-                    return;
-                }
-                let Ok(schema) = schema_locator.event_schema(record) else {
-                    return;
-                };
-                let parser = Parser::create(record, &schema);
-                let size = parse_transfer_size(&parser);
-                if size == 0 {
-                    return;
-                }
-                let pid = record.process_id();
-                let mut g = match acc_cb.lock() {
-                    Ok(g) => g,
-                    Err(e) => e.into_inner(),
-                };
-                if g.last_name_refresh.elapsed() > Duration::from_secs(5) {
-                    refresh_pid_names(&mut g.names);
-                    g.last_name_refresh = Instant::now();
-                }
-                let name = g
-                    .names
-                    .get(&pid)
-                    .cloned()
-                    .unwrap_or_else(|| format!("pid:{pid}"));
-                g.events = g.events.saturating_add(1);
-                events_cb.fetch_add(1, Ordering::Relaxed);
-                if op == 11 {
-                    g.write_bytes = g.write_bytes.saturating_add(size);
-                    *g.by_w.entry(name).or_insert(0) += size;
-                } else {
-                    g.read_bytes = g.read_bytes.saturating_add(size);
-                    *g.by_r.entry(name).or_insert(0) += size;
-                }
-            };
+            // A forced daemon restart cannot run Drop. Reuse one ACDF-owned name so
+            // a new elevated instance can clean only its own stale kernel session.
+            let _ = ferrisetw::trace::stop_trace_by_name(ETW_SESSION_NAME);
+            thread::sleep(Duration::from_millis(150));
 
-            let provider = Provider::kernel(&kernel_providers::DISK_IO_PROVIDER)
-                .add_callback(callback)
-                .build();
+            let mut last_error = None;
+            for attempt in 0..2 {
+                let acc_cb = Arc::clone(&acc_t);
+                let events_cb = Arc::clone(&events_t);
+                let callback = move |record: &EventRecord, schema_locator: &SchemaLocator| {
+                    // Classic DiskIo complete: 10=Read, 11=Write
+                    let op = record.opcode();
+                    if op != 10 && op != 11 {
+                        return;
+                    }
+                    let Ok(schema) = schema_locator.event_schema(record) else {
+                        return;
+                    };
+                    let parser = Parser::create(record, &schema);
+                    let size = parse_transfer_size(&parser);
+                    if size == 0 {
+                        return;
+                    }
+                    let pid = record.process_id();
+                    let mut g = match acc_cb.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    if g.last_name_refresh.elapsed() > Duration::from_secs(5) {
+                        refresh_pid_names(&mut g.names);
+                        g.last_name_refresh = Instant::now();
+                    }
+                    let name = g
+                        .names
+                        .get(&pid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("pid:{pid}"));
+                    g.events = g.events.saturating_add(1);
+                    events_cb.fetch_add(1, Ordering::Relaxed);
+                    if op == 11 {
+                        g.write_bytes = g.write_bytes.saturating_add(size);
+                        *g.by_w.entry(name).or_insert(0) += size;
+                    } else {
+                        g.read_bytes = g.read_bytes.saturating_add(size);
+                        *g.by_r.entry(name).or_insert(0) += size;
+                    }
+                };
 
-            let session_name = format!("ACDF-DiskIO-{}", std::process::id());
-            match KernelTrace::new()
-                .named(session_name)
-                .enable(provider)
-                .start_and_process()
-            {
-                Ok(trace) => {
-                    let _ = tx.send(Ok(()));
-                    while running_t.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(200));
+                let provider = Provider::kernel(&kernel_providers::DISK_IO_PROVIDER)
+                    .add_callback(callback)
+                    .build();
+                match KernelTrace::new()
+                    .named(ETW_SESSION_NAME.to_string())
+                    .enable(provider)
+                    .start_and_process()
+                {
+                    Ok(trace) => {
+                        let _ = tx.send(Ok(()));
+                        while running_t.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(200));
+                        }
+                        let _ = trace.stop();
+                        return;
                     }
-                    let _ = trace.stop();
-                }
-                Err(e) => {
-                    let msg = format!("ETW KernelTrace failed: {e:?} (often needs Admin)");
-                    if let Ok(mut slot) = err_t.lock() {
-                        *slot = Some(msg.clone());
+                    Err(e) => {
+                        last_error = Some(format!("{e:?}"));
+                        if attempt == 0 {
+                            let _ = ferrisetw::trace::stop_trace_by_name(ETW_SESSION_NAME);
+                            thread::sleep(Duration::from_millis(500));
+                        }
                     }
-                    let _ = tx.send(Err(msg));
                 }
             }
+
+            let msg = format!(
+                "ETW KernelTrace failed after cleanup/retry: {} (requires elevated daemon)",
+                last_error.unwrap_or_else(|| "unknown error".into())
+            );
+            if let Ok(mut slot) = err_t.lock() {
+                *slot = Some(msg.clone());
+            }
+            let _ = tx.send(Err(msg));
         })
         .map_err(|e| format!("spawn etw: {e}"))?;
 
@@ -203,7 +223,7 @@ fn start_windows() -> Result<EtwDiskProbe, String> {
             events_total,
             acc,
             err,
-            _join: Some(join),
+            join: Some(join),
         }),
         Ok(Err(e)) => {
             running.store(false, Ordering::SeqCst);

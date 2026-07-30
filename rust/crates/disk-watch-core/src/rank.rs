@@ -8,13 +8,17 @@ use std::time::Instant;
 
 const MAX_PROCS: usize = 40;
 const SAVE_EVERY_SECS: u64 = 20;
-/// v1 = raw Process IO ∫ (sums ≫ disk). v2 = physical-disk attribution.
-const SCHEMA: u32 = 2;
+/// v1 = raw Process IO; v2 = forced physical-disk attribution; v3 = capped estimate.
+const SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RankSnapshot {
     pub disk_w_mb: f64,
     pub disk_r_mb: f64,
+    #[serde(default)]
+    pub unattributed_w_mb: f64,
+    #[serde(default)]
+    pub unattributed_r_mb: f64,
     pub procs_w: Vec<RankEntry>,
     pub procs_r: Vec<RankEntry>,
 }
@@ -31,6 +35,10 @@ struct RankFile {
     schema: u32,
     disk_w_mb: f64,
     disk_r_mb: f64,
+    #[serde(default)]
+    unattributed_w_mb: f64,
+    #[serde(default)]
+    unattributed_r_mb: f64,
     procs_w: HashMap<String, f64>,
     procs_r: HashMap<String, f64>,
     updated: Option<String>,
@@ -81,12 +89,14 @@ impl RankStore {
         RankSnapshot {
             disk_w_mb: self.data.disk_w_mb,
             disk_r_mb: self.data.disk_r_mb,
+            unattributed_w_mb: self.data.unattributed_w_mb,
+            unattributed_r_mb: self.data.unattributed_r_mb,
             procs_w: top_map(&self.data.procs_w, MAX_PROCS),
             procs_r: top_map(&self.data.procs_r, MAX_PROCS),
         }
     }
 
-    /// PDH path: rates (MB/s) × dt, attribute disk share by process rate weights.
+    /// PDH fallback: cap attribution by both physical bytes and logical Process IO.
     pub fn on_sample(
         &mut self,
         t_unix: f64,
@@ -108,8 +118,10 @@ impl RankStore {
         let disk_r = disk_r_mb_s.max(0.0) * dt;
         self.data.disk_w_mb += disk_w;
         self.data.disk_r_mb += disk_r;
-        attribute_disk(&mut self.data.procs_w, writers, disk_w);
-        attribute_disk(&mut self.data.procs_r, readers, disk_r);
+        let attributed_w = attribute_disk_capped(&mut self.data.procs_w, writers, disk_w, dt);
+        let attributed_r = attribute_disk_capped(&mut self.data.procs_r, readers, disk_r, dt);
+        self.data.unattributed_w_mb += (disk_w - attributed_w).max(0.0);
+        self.data.unattributed_r_mb += (disk_r - attributed_r).max(0.0);
         self.mark_dirty_maybe_save();
     }
 
@@ -127,20 +139,10 @@ impl RankStore {
         let r_mb = read_bytes as f64 / (1024.0 * 1024.0);
         self.data.disk_w_mb += w_mb;
         self.data.disk_r_mb += r_mb;
-        for (name, b) in writers {
-            if name.is_empty() || *b == 0 {
-                continue;
-            }
-            *self.data.procs_w.entry(name.clone()).or_insert(0.0) +=
-                *b as f64 / (1024.0 * 1024.0);
-        }
-        for (name, b) in readers {
-            if name.is_empty() || *b == 0 {
-                continue;
-            }
-            *self.data.procs_r.entry(name.clone()).or_insert(0.0) +=
-                *b as f64 / (1024.0 * 1024.0);
-        }
+        let attributed_w = attribute_exact(&mut self.data.procs_w, writers, w_mb);
+        let attributed_r = attribute_exact(&mut self.data.procs_r, readers, r_mb);
+        self.data.unattributed_w_mb += (w_mb - attributed_w).max(0.0);
+        self.data.unattributed_r_mb += (r_mb - attributed_r).max(0.0);
         self.mark_dirty_maybe_save();
     }
 
@@ -189,31 +191,72 @@ impl RankStore {
     }
 
     fn trim_maps(&mut self) {
-        trim_map(&mut self.data.procs_w, MAX_PROCS * 2);
-        trim_map(&mut self.data.procs_r, MAX_PROCS * 2);
+        self.data.unattributed_w_mb += trim_map(&mut self.data.procs_w, MAX_PROCS * 2);
+        self.data.unattributed_r_mb += trim_map(&mut self.data.procs_r, MAX_PROCS * 2);
     }
 }
 
-/// Split `disk_mb` across named rates (only positive). No-op if rates empty / disk 0.
-fn attribute_disk(map: &mut HashMap<String, f64>, rates: &[(String, f64)], disk_mb: f64) {
-    if disk_mb <= 0.0 {
-        return;
+/// Attribute at most the observed Process IO. Unexplained physical bytes stay unattributed.
+fn attribute_disk_capped(
+    map: &mut HashMap<String, f64>,
+    rates_mb_s: &[(String, f64)],
+    disk_mb: f64,
+    dt: f64,
+) -> f64 {
+    if disk_mb <= 0.0 || dt <= 0.0 {
+        return 0.0;
     }
-    let mut weight = 0.0_f64;
-    for (name, r) in rates {
-        if !name.is_empty() && *r > 0.0 {
-            weight += *r;
-        }
+    let logical_mb: f64 = rates_mb_s
+        .iter()
+        .filter(|(name, rate)| !name.is_empty() && *rate > 0.0)
+        .map(|(_, rate)| rate * dt)
+        .sum();
+    if logical_mb <= 0.0 {
+        return 0.0;
     }
-    if weight <= 0.0 {
-        return;
-    }
-    for (name, r) in rates {
-        if name.is_empty() || *r <= 0.0 {
+
+    let scale = (disk_mb / logical_mb).min(1.0);
+    let mut attributed = 0.0;
+    for (name, rate) in rates_mb_s {
+        if name.is_empty() || *rate <= 0.0 {
             continue;
         }
-        *map.entry(name.clone()).or_insert(0.0) += disk_mb * (*r / weight);
+        let mb = rate * dt * scale;
+        *map.entry(name.clone()).or_insert(0.0) += mb;
+        attributed += mb;
     }
+    attributed.min(disk_mb)
+}
+
+/// ETW bytes are disk IO, but keep the total invariant if an event stream is incomplete.
+fn attribute_exact(
+    map: &mut HashMap<String, f64>,
+    amounts: &[(String, u64)],
+    total_mb: f64,
+) -> f64 {
+    if total_mb <= 0.0 {
+        return 0.0;
+    }
+    let raw_mb: f64 = amounts
+        .iter()
+        .filter(|(name, bytes)| !name.is_empty() && *bytes > 0)
+        .map(|(_, bytes)| *bytes as f64 / (1024.0 * 1024.0))
+        .sum();
+    if raw_mb <= 0.0 {
+        return 0.0;
+    }
+
+    let scale = (total_mb / raw_mb).min(1.0);
+    let mut attributed = 0.0;
+    for (name, bytes) in amounts {
+        if name.is_empty() || *bytes == 0 {
+            continue;
+        }
+        let mb = *bytes as f64 / (1024.0 * 1024.0) * scale;
+        *map.entry(name.clone()).or_insert(0.0) += mb;
+        attributed += mb;
+    }
+    attributed.min(total_mb)
 }
 
 fn top_map(m: &HashMap<String, f64>, n: usize) -> Vec<RankEntry> {
@@ -229,14 +272,60 @@ fn top_map(m: &HashMap<String, f64>, n: usize) -> Vec<RankEntry> {
     v
 }
 
-fn trim_map(m: &mut HashMap<String, f64>, keep: usize) {
+fn trim_map(m: &mut HashMap<String, f64>, keep: usize) -> f64 {
     if m.len() <= keep {
-        return;
+        return 0.0;
     }
     let mut v: Vec<_> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
     v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     m.clear();
-    for (k, val) in v.into_iter().take(keep) {
+    let mut dropped = 0.0;
+    for (index, (k, val)) in v.into_iter().enumerate() {
+        if index >= keep {
+            dropped += val;
+            continue;
+        }
         m.insert(k, val);
+    }
+    dropped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_never_exceeds_process_logical_io() {
+        let mut map = HashMap::new();
+        let rates = vec![("edge".into(), 1.0), ("webview".into(), 0.5)];
+
+        let attributed = attribute_disk_capped(&mut map, &rates, 10.0, 2.0);
+
+        assert!((attributed - 3.0).abs() < 1e-9);
+        assert!((map["edge"] - 2.0).abs() < 1e-9);
+        assert!((map["webview"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fallback_never_exceeds_physical_disk_total() {
+        let mut map = HashMap::new();
+        let rates = vec![("edge".into(), 8.0), ("other".into(), 2.0)];
+
+        let attributed = attribute_disk_capped(&mut map, &rates, 5.0, 1.0);
+
+        assert!((attributed - 5.0).abs() < 1e-9);
+        assert!((map["edge"] - 4.0).abs() < 1e-9);
+        assert!((map["other"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn trimmed_totals_become_unattributed() {
+        let mut map = HashMap::from([("large".to_string(), 5.0), ("small".to_string(), 1.0)]);
+
+        let dropped = trim_map(&mut map, 1);
+
+        assert_eq!(map.len(), 1);
+        assert_eq!(map["large"], 5.0);
+        assert_eq!(dropped, 1.0);
     }
 }

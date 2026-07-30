@@ -24,6 +24,13 @@ pub struct Config {
     pub read_bytes_threshold: u64,
     pub read_write_ratio: f64,
     pub read_sustain_sec: u32,
+    /// Per-app write alert threshold (B/s). A single process holding above this
+    /// for write_sustain_sec triggers an app-scoped alert. Default 1 MB/s.
+    pub app_write_bytes_threshold: u64,
+    /// Per-app read alert threshold (B/s). Default 20 MB/s.
+    pub app_read_bytes_threshold: u64,
+    /// Per-app read/write ratio gate (mirrors full-disk read_write_ratio semantics).
+    pub app_read_write_ratio: f64,
     /// Preferred sample period in milliseconds (PDH poll). Default 500.
     pub sample_interval_ms: u32,
     /// Legacy seconds; if set in JSON without sample_interval_ms, converted to ms.
@@ -35,6 +42,8 @@ pub struct Config {
     pub codex_notify: bool,
     /// logs_* on RAM/store + PATH codex shim (deploy-codex-protect).
     pub codex_logs_ram: bool,
+    /// Run the isolated ACDF Frida guardian and attach every native Codex process.
+    pub codex_hook_enabled: bool,
     /// Kernel DiskIO ETW for byte-accurate rank (needs admin; default off).
     pub etw_disk: bool,
     pub codex_home: PathBuf,
@@ -54,12 +63,16 @@ impl Default for Config {
             read_write_ratio: 5.0,
             // wall-clock seconds of continuous high read before alert
             read_sustain_sec: 3,
+            app_write_bytes_threshold: 1024 * 1024,
+            app_read_bytes_threshold: 20 * 1024 * 1024,
+            app_read_write_ratio: 5.0,
             sample_interval_ms: 500,
             sample_interval_sec: 0,
             cooldown_sec: 60,
             persist_stats: false,
             codex_notify: false,
             codex_logs_ram: false,
+            codex_hook_enabled: false,
             etw_disk: false,
             codex_home: directories::UserDirs::new()
                 .map(|u| u.home_dir().join(".codex"))
@@ -102,6 +115,9 @@ impl Config {
         if let Some(b) = bool_key(v, &["codex_logs_ram", "CodexLogsRam"]) {
             c.codex_logs_ram = b;
         }
+        if let Some(b) = bool_key(v, &["codex_hook_enabled", "CodexHookEnabled"]) {
+            c.codex_hook_enabled = b;
+        }
         if let Some(b) = bool_key(v, &["etw_disk", "EtwDisk", "experimental_etw"]) {
             c.etw_disk = b;
         }
@@ -123,6 +139,15 @@ impl Config {
         }
         if let Some(n) = u64_key(v, &["read_sustain_sec", "ReadSustainSec"]) {
             c.read_sustain_sec = n as u32;
+        }
+        if let Some(n) = u64_key(v, &["app_write_bytes_threshold", "AppWriteBytesThreshold"]) {
+            c.app_write_bytes_threshold = n;
+        }
+        if let Some(n) = u64_key(v, &["app_read_bytes_threshold", "AppReadBytesThreshold"]) {
+            c.app_read_bytes_threshold = n;
+        }
+        if let Some(n) = f64_key(v, &["app_read_write_ratio", "AppReadWriteRatio"]) {
+            c.app_read_write_ratio = n;
         }
         if let Some(n) = u64_key(v, &["sample_interval_ms", "SampleIntervalMs"]) {
             c.sample_interval_ms = n.clamp(200, 10_000) as u32;
@@ -185,7 +210,8 @@ impl Config {
 }
 
 fn bool_key(v: &Value, keys: &[&str]) -> Option<bool> {
-    keys.iter().find_map(|k| v.get(*k).and_then(|x| x.as_bool()))
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(|x| x.as_bool()))
 }
 fn u64_key(v: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|k| {
@@ -197,8 +223,10 @@ fn u64_key(v: &Value, keys: &[&str]) -> Option<u64> {
     })
 }
 fn f64_key(v: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter()
-        .find_map(|k| v.get(*k).and_then(|x| x.as_f64().or_else(|| x.as_u64().map(|u| u as f64))))
+    keys.iter().find_map(|k| {
+        v.get(*k)
+            .and_then(|x| x.as_f64().or_else(|| x.as_u64().map(|u| u as f64)))
+    })
 }
 fn str_key(v: &Value, keys: &[&str]) -> Option<String> {
     keys.iter()
@@ -224,11 +252,13 @@ mod tests {
         let v: Value = serde_json::json!({
             "write_bytes_threshold": 1048576,
             "cooldown_sec": 30,
-            "sample_interval_sec": 2
+            "sample_interval_sec": 2,
+            "codex_hook_enabled": true
         });
         let c = Config::from_json_value(&v);
         assert_eq!(c.write_bytes_threshold, 1048576);
         assert_eq!(c.cooldown_sec, 30);
         assert_eq!(c.sample_period_ms(), 2000);
+        assert!(c.codex_hook_enabled);
     }
 }

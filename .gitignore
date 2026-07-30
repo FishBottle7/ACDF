@@ -17,6 +17,7 @@ handler-trace.log
 # Large backups should not be committed
 **/codex-backup*/
 assets/*.lnk
+*.bak
 
 # Optional local
 .env

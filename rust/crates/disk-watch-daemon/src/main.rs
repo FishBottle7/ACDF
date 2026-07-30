@@ -5,8 +5,8 @@
 use anyhow::{Context, Result};
 use disk_watch_core::{
     codex_has_logs_reparse, codex_is_logs_ram_mode, codex_process_running, AlertKind, AlertState,
-    Config, EtwDiskProbe, RankStore, Request, Response, Sampler, StatusSnapshot, TopProc,
-    Whitelist, IPC_ADDR, MUTEX_NAME,
+    Config, EtwDiskDelta, EtwDiskProbe, ProcessIo, RankStore, Request, Response, Sampler,
+    StatusSnapshot, TopProc, Whitelist, IPC_ADDR, MUTEX_NAME,
 };
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
@@ -17,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+mod guardian;
 #[cfg(windows)]
 mod toast;
 
@@ -32,6 +33,8 @@ struct Shared {
 
 const IPC_MAX_LINE: usize = 64 * 1024;
 const IPC_MAX_INFLIGHT: usize = 32;
+const LIVE_PROCESS_LIMIT: usize = 5;
+const RANK_PROCESS_LIMIT: usize = 40;
 
 fn append_log(path: &std::path::Path, level: &str, msg: &str) {
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(path));
@@ -78,6 +81,33 @@ fn try_toast(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32
     {
         let _ = (title, body, whitelist, kill);
     }
+}
+
+fn etw_process_rates(
+    amounts: &[(String, u64)],
+    elapsed_sec: f64,
+    pdh_processes: &[ProcessIo],
+    write: bool,
+) -> Vec<ProcessIo> {
+    let elapsed_sec = elapsed_sec.max(0.001);
+    amounts
+        .iter()
+        .filter(|(name, bytes)| !name.is_empty() && *bytes > 0)
+        .map(|(name, bytes)| {
+            let bps = *bytes as f64 / elapsed_sec;
+            let pid = pdh_processes
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name))
+                .map(|p| p.pid)
+                .unwrap_or(0);
+            ProcessIo {
+                name: name.clone(),
+                pid,
+                write_bps: if write { bps } else { 0.0 },
+                read_bps: if write { 0.0 } else { bps },
+            }
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -139,6 +169,116 @@ fn find_deploy_script() -> Option<std::path::PathBuf> {
         );
     }
     cands.into_iter().find(|p| p.is_file())
+}
+
+fn find_ram_script() -> Option<std::path::PathBuf> {
+    // Same lookup strategy as find_deploy_script, but for codex-logs-ram.ps1.
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            cands.push(d.join("codex-logs-ram.ps1"));
+            cands.push(d.join("tools").join("codex-logs-ram.ps1"));
+            cands.push(d.join("..").join("tools").join("codex-logs-ram.ps1"));
+            cands.push(
+                d.join("..")
+                    .join("..")
+                    .join("..")
+                    .join("tools")
+                    .join("codex-logs-ram.ps1"),
+            );
+        }
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    cands.push(
+        manifest
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("tools")
+            .join("codex-logs-ram.ps1"),
+    );
+    cands.push(
+        manifest
+            .join("..")
+            .join("..")
+            .join("tools")
+            .join("codex-logs-ram.ps1"),
+    );
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        cands.push(
+            PathBuf::from(local)
+                .join("ACDF")
+                .join("tools")
+                .join("codex-logs-ram.ps1"),
+        );
+    }
+    cands.into_iter().find(|p| p.is_file())
+}
+
+fn run_dismount_ram_disk() -> Result<String, String> {
+    let script = find_ram_script().ok_or_else(|| {
+        "找不到 codex-logs-ram.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string()
+    })?;
+    let pwsh = which_pwsh();
+    let mut cmd = std::process::Command::new(&pwsh);
+    cmd.arg("-NoProfile")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script)
+        .arg("-DismountRamDisk");
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("NO_COLOR", "1");
+    let out = cmd.output().map_err(|e| format!("无法启动 pwsh: {e}"))?;
+    let stdout = decode_console_bytes(&out.stdout);
+    let stderr = decode_console_bytes(&out.stderr);
+    let raw = strip_ansi(&format!("{stdout}\n{stderr}"));
+    let full: String = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Persist log for debugging, mirror deploy path naming.
+    let log_path = {
+        let p = disk_watch_core::data_dir().join("last-dismount.log");
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let header = format!(
+            "=== {} DismountRamDisk exit={:?} ===\n",
+            chrono::Local::now().to_rfc3339(),
+            out.status.code()
+        );
+        let _ = std::fs::write(&p, format!("{header}{full}\n"));
+        p
+    };
+    let log_hint = format!("完整日志: {}", log_path.display());
+
+    if out.status.success() {
+        let summary = full
+            .lines()
+            .rev()
+            .find(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with('[')
+            })
+            .unwrap_or("已卸下内存盘");
+        Ok(format!("{summary}\n{log_hint}"))
+    } else {
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".into());
+        let body = if full.is_empty() {
+            "(无脚本输出)".into()
+        } else {
+            full
+        };
+        Err(format!("卸盘失败 (exit {code})。\n{body}\n{log_hint}"))
+    }
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -283,9 +423,7 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
         } else {
             full
         };
-        Err(format!(
-            "部署失败 (exit {code})\n{log_hint}\n\n{body}"
-        ))
+        Err(format!("部署失败 (exit {code})\n{log_hint}\n\n{body}"))
     }
 }
 
@@ -348,6 +486,8 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             g.status.uptime_sec = g.started.elapsed().as_secs();
             g.status.persist_stats = g.cfg.persist_stats;
             g.status.codex_notify = g.cfg.codex_notify;
+            g.status.app_write_bytes_threshold = g.cfg.app_write_bytes_threshold;
+            g.status.app_read_bytes_threshold = g.cfg.app_read_bytes_threshold;
             g.status.codex_logs_ram = g.cfg.codex_logs_ram
                 || codex_is_logs_ram_mode(&g.cfg.codex_home)
                 || codex_has_logs_reparse(&g.cfg.codex_home);
@@ -356,6 +496,7 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             g.status.ram_drive_ready = drive;
             g.status.codex_running = codex_process_running();
             g.status.etw_disk = g.cfg.etw_disk;
+            g.status.guardian.enabled = g.cfg.codex_hook_enabled;
             g.status.whitelist = g.wl.list();
             Response::ok_status(g.status.clone())
         }
@@ -380,6 +521,7 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
                     g.status.codex_notify = g.cfg.codex_notify;
                     g.status.codex_logs_ram = g.cfg.codex_logs_ram;
                     g.status.etw_disk = g.cfg.etw_disk;
+                    g.status.guardian.enabled = g.cfg.codex_hook_enabled;
                     let extra = if etw_changed {
                         " · etw_disk 已变（客户端可自动重启 daemon）"
                     } else {
@@ -411,6 +553,13 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
                 Err(e) => Response::err(e),
             }
         }
+        Request::DismountRamDisk => {
+            drop(g);
+            match run_dismount_ram_disk() {
+                Ok(msg) => Response::ok_msg(msg),
+                Err(e) => Response::err(e),
+            }
+        }
         Request::ReloadWhitelist => {
             let path = g.cfg.whitelist_path();
             g.wl.reload(&path);
@@ -434,10 +583,23 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
         Request::ReloadConfig => match Config::load() {
             Ok(c) => {
                 g.cfg = c;
+                g.status.guardian.enabled = g.cfg.codex_hook_enabled;
                 Response::ok_msg("config reloaded")
             }
             Err(e) => Response::err(e.to_string()),
         },
+        Request::SetGuardian { enabled } => {
+            g.cfg.codex_hook_enabled = enabled;
+            g.status.guardian.enabled = enabled;
+            match g.cfg.save() {
+                Ok(()) => Response::ok_msg(if enabled {
+                    "ACDF guardian enabled"
+                } else {
+                    "ACDF guardian disabled"
+                }),
+                Err(e) => Response::err(e.to_string()),
+            }
+        }
     }
 }
 
@@ -513,8 +675,7 @@ fn spawn_ipc(shared: Arc<Mutex<Shared>>) -> Result<()> {
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -559,6 +720,7 @@ fn main() -> Result<()> {
 
     // Experimental ETW DiskIO (opt-in). Fail soft → stay on PDH.
     let mut etw: Option<EtwDiskProbe> = None;
+    let mut etw_start_error: Option<String> = None;
     if cfg.etw_disk {
         match EtwDiskProbe::start() {
             Ok(p) => {
@@ -569,11 +731,13 @@ fn main() -> Result<()> {
             Err(e) => {
                 warn!("ETW disk probe failed: {e}");
                 append_log(&log_path, "etw", &format!("start failed: {e}"));
+                etw_start_error = Some(e);
             }
         }
     }
 
     let rank = RankStore::load(&cfg.data_dir);
+    let guardian_status = guardian::initial_status(cfg.codex_hook_enabled);
     let shared = Arc::new(Mutex::new(Shared {
         wl: Whitelist::load(&cfg.whitelist_path()),
         status: StatusSnapshot {
@@ -582,7 +746,11 @@ fn main() -> Result<()> {
             codex_notify: cfg.codex_notify,
             etw_disk: cfg.etw_disk,
             etw_active: etw.as_ref().map(|e| e.is_alive()).unwrap_or(false),
-            etw_error: etw.as_ref().and_then(|e| e.error()),
+            etw_error: etw
+                .as_ref()
+                .and_then(|e| e.error())
+                .or_else(|| etw_start_error.clone()),
+            guardian: guardian_status,
             ..Default::default()
         },
         cfg,
@@ -592,12 +760,14 @@ fn main() -> Result<()> {
     }));
 
     spawn_ipc(Arc::clone(&shared))?;
+    guardian::spawn_manager(Arc::clone(&shared), log_path.clone());
 
     let mut sampler = Sampler::new().context("sampler")?;
     let mut alerts = AlertState::new();
     let mut last_wl = Instant::now();
     let mut last_codex = Instant::now();
     let mut last_codex_names: Vec<String> = Vec::new();
+    let mut last_sample_tick = Instant::now();
 
     info!("sampling loop");
     loop {
@@ -630,9 +800,28 @@ fn main() -> Result<()> {
             (g.cfg.clone(), g.wl.clone())
         };
 
-        // Single PDH collect per loop (no triple tick)
-        match sampler.tick(5) {
-            Ok((snap, tops_w, tops_r)) => {
+        // Keep a wider PDH candidate set for conservative fallback attribution.
+        match sampler.tick(RANK_PROCESS_LIMIT) {
+            Ok((snap, pdh_w, pdh_r)) => {
+                let elapsed_sec = last_sample_tick.elapsed().as_secs_f64().clamp(0.2, 3.0);
+                last_sample_tick = Instant::now();
+                let etw_delta: Option<EtwDiskDelta> = etw
+                    .as_ref()
+                    .filter(|probe| probe.is_alive())
+                    .map(|probe| probe.take_delta());
+                let process_io_exact = etw_delta.is_some();
+                let (alert_w, alert_r) = if let Some(delta) = etw_delta.as_ref() {
+                    (
+                        etw_process_rates(&delta.writers, elapsed_sec, &pdh_w, true),
+                        etw_process_rates(&delta.readers, elapsed_sec, &pdh_r, false),
+                    )
+                } else {
+                    (
+                        pdh_w.iter().take(LIVE_PROCESS_LIMIT).cloned().collect(),
+                        pdh_r.iter().take(LIVE_PROCESS_LIMIT).cloned().collect(),
+                    )
+                };
+
                 {
                     let mut g = match shared.lock() {
                         Ok(g) => g,
@@ -641,8 +830,9 @@ fn main() -> Result<()> {
                     g.status.write_bps = snap.write_bps;
                     g.status.read_bps = snap.read_bps;
                     g.status.write_iops = snap.write_iops;
-                    g.status.top_writers = tops_w
+                    g.status.top_writers = alert_w
                         .iter()
+                        .take(LIVE_PROCESS_LIMIT)
                         .map(|p| TopProc {
                             name: p.name.clone(),
                             pid: p.pid,
@@ -650,8 +840,9 @@ fn main() -> Result<()> {
                             read_mb_s: p.read_bps / (1024.0 * 1024.0),
                         })
                         .collect();
-                    g.status.top_readers = tops_r
+                    g.status.top_readers = alert_r
                         .iter()
+                        .take(LIVE_PROCESS_LIMIT)
                         .map(|p| TopProc {
                             name: p.name.clone(),
                             pid: p.pid,
@@ -662,44 +853,36 @@ fn main() -> Result<()> {
                     let t_unix = snap.ts.timestamp() as f64
                         + f64::from(snap.ts.timestamp_subsec_millis()) / 1000.0;
 
-                    // Rank: prefer ETW byte deltas when session alive; else PDH rate×dt
-                    let used_etw = if let Some(probe) = etw.as_ref() {
-                        if probe.is_alive() {
-                            let d = probe.take_delta();
-                            g.status.etw_active = true;
-                            g.status.etw_events = probe.events_total();
-                            g.status.etw_error = None;
-                            if d.events > 0 || d.write_bytes > 0 || d.read_bytes > 0 {
-                                g.rank.on_etw_bytes(
-                                    t_unix,
-                                    d.write_bytes,
-                                    d.read_bytes,
-                                    &d.writers,
-                                    &d.readers,
-                                );
-                            }
-                            true
-                        } else {
-                            g.status.etw_active = false;
-                            g.status.etw_error = probe.error();
-                            false
+                    if let Some(delta) = etw_delta.as_ref() {
+                        g.status.etw_active = true;
+                        g.status.etw_events =
+                            etw.as_ref().map(|probe| probe.events_total()).unwrap_or(0);
+                        g.status.etw_error = None;
+                        if delta.events > 0 || delta.write_bytes > 0 || delta.read_bytes > 0 {
+                            g.rank.on_etw_bytes(
+                                t_unix,
+                                delta.write_bytes,
+                                delta.read_bytes,
+                                &delta.writers,
+                                &delta.readers,
+                            );
                         }
                     } else {
                         g.status.etw_active = false;
-                        false
-                    };
-                    if !used_etw {
-                        let writers: Vec<(String, f64)> = g
-                            .status
-                            .top_writers
+                        g.status.etw_error = if cfg_snap.etw_disk {
+                            etw.as_ref()
+                                .and_then(|probe| probe.error())
+                                .or_else(|| etw_start_error.clone())
+                        } else {
+                            None
+                        };
+                        let writers: Vec<(String, f64)> = pdh_w
                             .iter()
-                            .map(|p| (p.name.clone(), p.write_mb_s))
+                            .map(|p| (p.name.clone(), p.write_bps / (1024.0 * 1024.0)))
                             .collect();
-                        let readers: Vec<(String, f64)> = g
-                            .status
-                            .top_readers
+                        let readers: Vec<(String, f64)> = pdh_r
                             .iter()
-                            .map(|p| (p.name.clone(), p.read_mb_s))
+                            .map(|p| (p.name.clone(), p.read_bps / (1024.0 * 1024.0)))
                             .collect();
                         g.rank.on_sample(
                             t_unix,
@@ -725,7 +908,14 @@ fn main() -> Result<()> {
                     }
                 }
 
-                let outcomes = alerts.on_tick(&cfg_snap, &snap, &tops_w, &tops_r, &wl_snap);
+                let outcomes = alerts.on_tick(
+                    &cfg_snap,
+                    &snap,
+                    &alert_w,
+                    &alert_r,
+                    &wl_snap,
+                    process_io_exact,
+                );
                 for o in outcomes {
                     let kind = match o.kind {
                         AlertKind::Write => "WRITE",
@@ -755,62 +945,90 @@ fn main() -> Result<()> {
                             &log_path,
                             "SUPPRESS",
                             &format!(
-                                "{kind} w={:.1}MB/s r={:.1}MB/s top={top_s}",
+                                "{kind} physical_w={:.1}MB/s physical_r={:.1}MB/s candidates={top_s}",
                                 o.avg_write_bps / (1024.0 * 1024.0),
                                 o.avg_read_bps / (1024.0 * 1024.0)
                             ),
                         );
+                        continue;
+                    }
+
+                    let physical_w_mb = o.avg_write_bps / (1024.0 * 1024.0);
+                    let physical_r_mb = o.avg_read_bps / (1024.0 * 1024.0);
+                    let process_source = if o.culprit.is_some() {
+                        "etw"
                     } else {
-                        let msg = format!(
-                            "{kind} w={:.1}MB/s r={:.1}MB/s iops={:.0} dur={}s top={top_s}",
-                            o.avg_write_bps / (1024.0 * 1024.0),
-                            o.avg_read_bps / (1024.0 * 1024.0),
-                            o.avg_write_iops,
-                            o.duration_sec
-                        );
-                        append_log(&log_path, "ALERT", &msg);
-                        {
-                            let mut g = shared.lock().unwrap();
-                            g.status.last_alert = Some(msg.clone());
-                            match o.kind {
-                                AlertKind::Write => g.status.alert_write_today += 1,
-                                AlertKind::Read => g.status.alert_read_today += 1,
-                            }
-                        }
-                        let title = match o.kind {
-                            AlertKind::Write => "高频写盘",
-                            AlertKind::Read => "扫盘",
-                        };
-                        let body = format!(
-                            "{:.1} MB/s · 持续 {}s\n{top_s}",
-                            if o.kind == AlertKind::Write {
-                                o.avg_write_bps
-                            } else {
-                                o.avg_read_bps
-                            } / (1024.0 * 1024.0),
-                            o.duration_sec
-                        );
-                        // 加白 + 杀进程(PID+进程名, handler 会二次校验)
-                        let self_pid = std::process::id();
-                        let offenders: Vec<_> = o
+                        "pdh-suspect"
+                    };
+                    let lead = if let Some((name, pid)) = o.culprit.as_ref() {
+                        let culprit_mb = o
                             .tops
-                            .iter()
-                            .filter(|p| !wl_snap.contains(&p.name))
-                            .collect();
-                        let wl_btns: Vec<String> = offenders
-                            .iter()
-                            .take(1)
-                            .map(|p| p.name.clone())
-                            .collect();
-                        let kill_btns: Vec<(String, u32)> = offenders
+                            .first()
+                            .map(|p| {
+                                (if o.kind == AlertKind::Write {
+                                    p.write_bps
+                                } else {
+                                    p.read_bps
+                                }) / (1024.0 * 1024.0)
+                            })
+                            .unwrap_or(0.0);
+                        if *pid > 0 {
+                            format!("ETW确认 {name}({pid})={culprit_mb:.1}MB/s（持续期均值）")
+                        } else {
+                            format!("ETW确认 {name}={culprit_mb:.1}MB/s（持续期均值）")
+                        }
+                    } else if top_s.is_empty() {
+                        "未找到可信进程来源".into()
+                    } else {
+                        format!("疑似来源: {top_s}")
+                    };
+                    let msg = format!(
+                        "{kind} source={process_source} {lead} physical_w={physical_w_mb:.1}MB/s physical_r={physical_r_mb:.1}MB/s iops={:.0} dur={}s",
+                        o.avg_write_iops, o.duration_sec
+                    );
+                    append_log(&log_path, "ALERT", &msg);
+                    {
+                        let mut g = shared.lock().unwrap();
+                        g.status.last_alert = Some(msg.clone());
+                        match o.kind {
+                            AlertKind::Write => g.status.alert_write_today += 1,
+                            AlertKind::Read => g.status.alert_read_today += 1,
+                        }
+                    }
+                    let title = match (o.kind, o.culprit.is_some()) {
+                        (AlertKind::Write, true) => "ETW确认单应用写盘",
+                        (AlertKind::Read, true) => "ETW确认单应用读盘",
+                        (AlertKind::Write, false) => "物理盘高频写入",
+                        (AlertKind::Read, false) => "物理盘高频读取",
+                    };
+                    let body = format!(
+                        "{lead} · 持续 {}s\n物理盘 {:.1}/{:.1} MB/s",
+                        o.duration_sec, physical_w_mb, physical_r_mb
+                    );
+                    let exact_process = o.culprit.is_some();
+                    let self_pid = std::process::id();
+                    let offenders: Vec<_> = o
+                        .tops
+                        .iter()
+                        .filter(|p| !wl_snap.contains(&p.name))
+                        .collect();
+                    let wl_btns: Vec<String> = if exact_process {
+                        offenders.iter().take(1).map(|p| p.name.clone()).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let kill_btns: Vec<(String, u32)> = if exact_process {
+                        offenders
                             .iter()
                             .filter(|p| p.pid > 0 && p.pid != self_pid)
                             .take(1)
                             .map(|p| (p.name.clone(), p.pid))
-                            .collect();
-                        try_toast(title, &body, &wl_btns, &kill_btns);
-                        info!(%kind, %top_s, "alert");
-                    }
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    try_toast(title, &body, &wl_btns, &kill_btns);
+                    info!(%kind, source = process_source, %lead, "disk alert");
 
                     if cfg_snap.persist_stats {
                         let rec = serde_json::json!({
@@ -820,6 +1038,8 @@ fn main() -> Result<()> {
                             "rbps": o.avg_read_bps,
                             "wiops": o.avg_write_iops,
                             "suppressed": o.suppressed,
+                            "process_source": process_source,
+                            "culprit": o.culprit.as_ref().map(|(n, _)| n.clone()),
                             "top": o.tops.iter().map(|p| serde_json::json!({
                                 "n": p.name, "p": p.pid,
                                 "w": p.write_bps/(1024.0*1024.0),

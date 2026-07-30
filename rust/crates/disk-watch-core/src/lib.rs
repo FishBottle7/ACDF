@@ -21,7 +21,7 @@ pub use codex::{
 };
 pub use config::{Config, ConfigError};
 pub use etw_disk::{EtwDiskDelta, EtwDiskProbe};
-pub use ipc::{Request, Response, StatusSnapshot, TopProc, IPC_ADDR};
+pub use ipc::{GuardianStatus, Request, Response, StatusSnapshot, TopProc, IPC_ADDR};
 pub use rank::{RankEntry, RankSnapshot, RankStore};
 pub use sample::{DiskSnapshot, ProcessIo, Sampler, SamplerError};
 pub use whitelist::Whitelist;

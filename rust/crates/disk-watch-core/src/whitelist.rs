@@ -73,6 +73,9 @@ impl Whitelist {
             fs::create_dir_all(p)?;
         }
         let list = self.list();
-        fs::write(path, serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()))
+        fs::write(
+            path,
+            serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
+        )
     }
 }

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/disk-watch-core",
     "crates/disk-watch-daemon",
+    "crates/disk-watch-guardian",
     "crates/disk-watch-cli",
     "crates/disk-watch-gui",
 ]

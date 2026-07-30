@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::sample::{DiskSnapshot, ProcessIo};
 use crate::whitelist::Whitelist;
 use chrono::{DateTime, Utc};
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertKind {
@@ -9,6 +10,7 @@ pub enum AlertKind {
     Read,
 }
 
+/// One alert outcome. `culprit` is set only for an ETW-confirmed process alert.
 #[derive(Debug, Clone)]
 pub struct TickOutcome {
     pub kind: AlertKind,
@@ -19,16 +21,41 @@ pub struct TickOutcome {
     pub duration_sec: u32,
     pub tops: Vec<ProcessIo>,
     pub suppressed: bool,
+    /// Per-app offender that triggered this alert, if any.
+    pub culprit: Option<(String, u32)>,
+}
+
+#[derive(Debug, Clone)]
+struct ProcTrack {
+    first_hot: Option<DateTime<Utc>>,
+    rate_window: VecDeque<f64>,
+}
+
+impl ProcTrack {
+    fn new(cap: usize) -> Self {
+        let mut q = VecDeque::with_capacity(cap + 1);
+        q.resize(cap.max(2), 0.0);
+        Self {
+            first_hot: None,
+            rate_window: q,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct AlertState {
+    // Full-disk aggregate (legacy) state
     first_write: Option<DateTime<Utc>>,
     first_read: Option<DateTime<Utc>>,
     last_write_alert: Option<DateTime<Utc>>,
     last_read_alert: Option<DateTime<Utc>>,
     write_window: Vec<DiskSnapshot>,
     read_window: Vec<DiskSnapshot>,
+    // Per-app state (by process name)
+    proc_write: HashMap<String, ProcTrack>,
+    proc_read: HashMap<String, ProcTrack>,
+    last_proc_write_alert: Option<(String, DateTime<Utc>)>,
+    last_proc_read_alert: Option<(String, DateTime<Utc>)>,
 }
 
 impl AlertState {
@@ -40,6 +67,10 @@ impl AlertState {
             last_read_alert: None,
             write_window: Vec::new(),
             read_window: Vec::new(),
+            proc_write: HashMap::new(),
+            proc_read: HashMap::new(),
+            last_proc_write_alert: None,
+            last_proc_read_alert: None,
         }
     }
 
@@ -50,18 +81,157 @@ impl AlertState {
         tops_write: &[ProcessIo],
         tops_read: &[ProcessIo],
         wl: &Whitelist,
+        process_io_exact: bool,
     ) -> Vec<TickOutcome> {
         let mut out = Vec::new();
         let now = snap.ts;
 
-        // Rolling average window ~ sustain period (in samples), min 2
         let sample_ms = cfg.sample_period_ms().max(200) as u32;
         let w_sustain = cfg.write_sustain_sec.max(1);
         let r_sustain = cfg.read_sustain_sec.max(1);
         let w_win = ((w_sustain * 1000) / sample_ms).max(2) as usize;
         let r_win = ((r_sustain * 1000) / sample_ms).max(2) as usize;
 
-        // --- write ---
+        // Per-process alerts require kernel DiskIO bytes. PDH Process IO also
+        // contains cached/network/device activity and is only a suspect list.
+        if process_io_exact {
+            let aw_thr = cfg.app_write_bytes_threshold as f64;
+            let mut seen_w: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for p in tops_write {
+                if wl.contains(&p.name) {
+                    continue;
+                }
+                seen_w.insert(p.name.as_str());
+                let hot = p.write_bps > aw_thr;
+                let t = self
+                    .proc_write
+                    .entry(p.name.clone())
+                    .or_insert_with(|| ProcTrack::new(w_win));
+                // push current rate into window (cap length)
+                t.rate_window.push_back(p.write_bps);
+                while t.rate_window.len() > w_win.max(2) {
+                    t.rate_window.pop_front();
+                }
+                if hot {
+                    if t.first_hot.is_none() {
+                        t.first_hot = Some(now);
+                    }
+                    let held_ms = t
+                        .first_hot
+                        .map(|t0| (now - t0).num_milliseconds().max(0) as u64)
+                        .unwrap_or(0);
+                    if held_ms >= u64::from(w_sustain) * 1000 {
+                        // cooldown per process
+                        let cooled = self
+                            .last_proc_write_alert
+                            .as_ref()
+                            .map(|(n, t)| {
+                                *n != p.name || (now - *t).num_seconds() as u32 > cfg.cooldown_sec
+                            })
+                            .unwrap_or(true);
+                        if cooled {
+                            let avg_w = mean(t.rate_window.iter().copied());
+                            self.last_proc_write_alert = Some((p.name.clone(), now));
+                            t.first_hot = None; // require re-hold after alert
+                            let dur = ((held_ms + 500) / 1000).max(1) as u32;
+                            out.push(TickOutcome {
+                                kind: AlertKind::Write,
+                                avg_write_bps: snap.write_bps,
+                                avg_read_bps: snap.read_bps,
+                                avg_write_iops: snap.write_iops,
+                                duration_sec: dur,
+                                tops: vec![ProcessIo {
+                                    name: p.name.clone(),
+                                    pid: p.pid,
+                                    write_bps: avg_w,
+                                    read_bps: 0.0,
+                                }],
+                                suppressed: false,
+                                culprit: Some((p.name.clone(), p.pid)),
+                            });
+                        }
+                    }
+                } else {
+                    t.first_hot = None;
+                }
+            }
+            self.proc_write.retain(|k, _| seen_w.contains(k.as_str()));
+
+            let ar_thr = cfg.app_read_bytes_threshold as f64;
+            let ar_ratio = cfg.app_read_write_ratio.max(0.0);
+            let mut seen_r: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for p in tops_read {
+                if wl.contains(&p.name) {
+                    continue;
+                }
+                seen_r.insert(p.name.as_str());
+                // ratio = read / write; if write tiny, treat ratio as high
+                let ratio = p.read_bps / p.write_bps.max(1.0);
+                let hot = p.read_bps > ar_thr && ratio >= ar_ratio;
+                let t = self
+                    .proc_read
+                    .entry(p.name.clone())
+                    .or_insert_with(|| ProcTrack::new(r_win));
+                t.rate_window.push_back(p.read_bps);
+                while t.rate_window.len() > r_win.max(2) {
+                    t.rate_window.pop_front();
+                }
+                if hot {
+                    if t.first_hot.is_none() {
+                        t.first_hot = Some(now);
+                    }
+                    let held_ms = t
+                        .first_hot
+                        .map(|t0| (now - t0).num_milliseconds().max(0) as u64)
+                        .unwrap_or(0);
+                    if held_ms >= u64::from(r_sustain) * 1000 {
+                        let cooled = self
+                            .last_proc_read_alert
+                            .as_ref()
+                            .map(|(n, t)| {
+                                *n != p.name || (now - *t).num_seconds() as u32 > cfg.cooldown_sec
+                            })
+                            .unwrap_or(true);
+                        if cooled {
+                            let avg_r = mean(t.rate_window.iter().copied());
+                            self.last_proc_read_alert = Some((p.name.clone(), now));
+                            t.first_hot = None;
+                            let dur = ((held_ms + 500) / 1000).max(1) as u32;
+                            out.push(TickOutcome {
+                                kind: AlertKind::Read,
+                                avg_write_bps: snap.write_bps,
+                                avg_read_bps: snap.read_bps,
+                                avg_write_iops: snap.write_iops,
+                                duration_sec: dur,
+                                tops: vec![ProcessIo {
+                                    name: p.name.clone(),
+                                    pid: p.pid,
+                                    write_bps: 0.0,
+                                    read_bps: avg_r,
+                                }],
+                                suppressed: false,
+                                culprit: Some((p.name.clone(), p.pid)),
+                            });
+                        }
+                    }
+                } else {
+                    t.first_hot = None;
+                }
+            }
+            self.proc_read.retain(|k, _| seen_r.contains(k.as_str()));
+        } else {
+            self.proc_write.clear();
+            self.proc_read.clear();
+        }
+
+        let app_write_fired = out
+            .iter()
+            .any(|o| o.kind == AlertKind::Write && o.culprit.is_some());
+        let app_read_fired = out
+            .iter()
+            .any(|o| o.kind == AlertKind::Read && o.culprit.is_some());
+
+        // Physical-disk aggregate is authoritative in every mode.
         self.write_window.push(snap.clone());
         while self.write_window.len() > w_win {
             self.write_window.remove(0);
@@ -85,7 +255,6 @@ impl AlertState {
                 .map(|t| (now - t).num_seconds() as u32 > cfg.cooldown_sec)
                 .unwrap_or(true);
 
-            // Wall-clock sustain (not sample-count): need full sustain_sec of continuous heat
             if held_ms >= u64::from(w_sustain) * 1000 && cooled {
                 let non_wl: Vec<_> = tops_write
                     .iter()
@@ -95,8 +264,7 @@ impl AlertState {
                 let suppressed =
                     !tops_write.is_empty() && tops_write.iter().all(|p| wl.contains(&p.name));
                 self.last_write_alert = Some(now);
-                self.first_write = None; // require re-hold after alert
-                // Real hold time (seconds, rounded); never invent ≥ sustain.
+                self.first_write = None;
                 let dur = ((held_ms + 500) / 1000).max(1) as u32;
                 out.push(TickOutcome {
                     kind: AlertKind::Write,
@@ -109,14 +277,15 @@ impl AlertState {
                     } else {
                         non_wl
                     },
-                    suppressed,
+                    suppressed: suppressed || app_write_fired,
+                    culprit: None,
                 });
             }
         } else {
             self.first_write = None;
         }
 
-        // --- read (scan) ---
+        // Full-disk read aggregate
         self.read_window.push(snap.clone());
         while self.read_window.len() > r_win {
             self.read_window.remove(0);
@@ -161,7 +330,8 @@ impl AlertState {
                     } else {
                         non_wl
                     },
-                    suppressed,
+                    suppressed: suppressed || app_read_fired,
+                    culprit: None,
                 });
             }
         } else {
@@ -178,5 +348,114 @@ fn mean(iter: impl Iterator<Item = f64>) -> f64 {
         0.0
     } else {
         v.iter().sum::<f64>() / v.len() as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(second: i64, write_bps: f64) -> DiskSnapshot {
+        DiskSnapshot {
+            ts: DateTime::<Utc>::from_timestamp(second, 0).unwrap(),
+            write_bps,
+            write_iops: 0.0,
+            read_bps: 0.0,
+        }
+    }
+
+    fn writer(write_bps: f64) -> ProcessIo {
+        ProcessIo {
+            name: "edge".into(),
+            pid: 42,
+            write_bps,
+            read_bps: 0.0,
+        }
+    }
+
+    fn quiet_disk_config() -> Config {
+        Config {
+            write_bytes_threshold: u64::MAX,
+            write_iops_threshold: f64::MAX,
+            write_sustain_sec: 1,
+            app_write_bytes_threshold: 1024 * 1024,
+            cooldown_sec: 0,
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn logical_process_io_cannot_alert_without_etw() {
+        let cfg = quiet_disk_config();
+        let mut state = AlertState::new();
+        let process = writer(100.0 * 1024.0 * 1024.0);
+        let wl = Whitelist::default();
+
+        assert!(state
+            .on_tick(&cfg, &snapshot(0, 0.0), &[process.clone()], &[], &wl, false)
+            .is_empty());
+        assert!(state
+            .on_tick(&cfg, &snapshot(2, 0.0), &[process], &[], &wl, false)
+            .is_empty());
+    }
+
+    #[test]
+    fn etw_process_io_can_alert_and_keeps_physical_rate_separate() {
+        let cfg = quiet_disk_config();
+        let mut state = AlertState::new();
+        let process = writer(10.0 * 1024.0 * 1024.0);
+        let wl = Whitelist::default();
+
+        state.on_tick(
+            &cfg,
+            &snapshot(0, 0.5 * 1024.0 * 1024.0),
+            &[process.clone()],
+            &[],
+            &wl,
+            true,
+        );
+        let outcomes = state.on_tick(
+            &cfg,
+            &snapshot(2, 0.5 * 1024.0 * 1024.0),
+            &[process],
+            &[],
+            &wl,
+            true,
+        );
+
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].culprit.as_ref().unwrap().0, "edge");
+        assert_eq!(outcomes[0].avg_write_bps, 0.5 * 1024.0 * 1024.0);
+        assert!(outcomes[0].tops[0].write_bps > outcomes[0].avg_write_bps);
+    }
+
+    #[test]
+    fn physical_disk_alert_still_fires_without_etw() {
+        let mut cfg = quiet_disk_config();
+        cfg.write_bytes_threshold = 1024 * 1024;
+        let mut state = AlertState::new();
+        let process = writer(2.0 * 1024.0 * 1024.0);
+        let wl = Whitelist::default();
+
+        state.on_tick(
+            &cfg,
+            &snapshot(0, 10.0 * 1024.0 * 1024.0),
+            &[process.clone()],
+            &[],
+            &wl,
+            false,
+        );
+        let outcomes = state.on_tick(
+            &cfg,
+            &snapshot(2, 10.0 * 1024.0 * 1024.0),
+            &[process],
+            &[],
+            &wl,
+            false,
+        );
+
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].culprit.is_none());
+        assert!(!outcomes[0].suppressed);
     }
 }

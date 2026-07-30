@@ -17,6 +17,7 @@ param(
     [switch]$Disable,
     [switch]$Ensure,
     [switch]$TryCreateRamDisk,
+    [switch]$DismountRamDisk,
     [switch]$Watch,
     [switch]$RingOnce,
     [switch]$CopyBack,
@@ -596,13 +597,61 @@ function Disable-RamLogs {
     Write-Host 'Disabled RAM logs mode.'
 }
 
+function Dismount-RamDisk {
+    # Bare dismount of the RAM volume — does NOT touch symlinks/startup/marker.
+    # WARNING: any data currently on the disk is lost (RAM disk is volatile).
+    # If logs_*.sqlite symlinks still point to it, they will dangle until redeploy.
+    $eff = Resolve-EffectiveBackend
+    $letter = $Drive
+    $root = '{0}:\' -f $letter
+    if (-not (Test-Path -LiteralPath $root)) {
+        Write-Host "Drive ${letter}: not mounted (nothing to do)."
+        return
+    }
+    if ($eff -eq 'OSFMount') {
+        $osf = @(
+            "${env:ProgramFiles}\OSFMount\OSFMount.com",
+            "${env:ProgramFiles(x86)}\OSFMount\OSFMount.com"
+        ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        if (-not $osf) { throw 'OSFMount.com not found' }
+        # Try soft dismount first; if a process holds a handle (exit=2 access denied),
+        # fall back to force dismount (-D) which closes volume forcibly.
+        foreach ($opt in @('-d', '-D')) {
+            $cmdLine = '"{0}" {1} -m {2}:' -f $osf, $opt, $letter
+            Write-Host "Dismount-RamDisk: $cmdLine"
+            $out = & cmd.exe /c $cmdLine 2>&1 | ForEach-Object { "$_" }
+            $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { -1 }
+            Write-Host ($out -join "`n")
+            Write-Host "osfmount $opt exit=$code"
+            if (-not (Test-Path -LiteralPath $root)) { break }
+            if ($code -eq 0) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    } elseif ($eff -eq 'ImDisk') {
+        $imdisk = (Get-Command imdisk -ErrorAction SilentlyContinue).Source
+        if (-not $imdisk) { throw 'ImDisk not found' }
+        $cmdLine = '"{0}" -D -m {1}:' -f $imdisk, $letter
+        $out = & cmd.exe /c $cmdLine 2>&1 | ForEach-Object { "$_" }
+        $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { -1 }
+        Write-Host ($out -join "`n")
+        Write-Host "imdisk -D exit=$code"
+    } else {
+        throw "Dismount-RamDisk: backend $eff does not support dismount"
+    }
+    if (Test-Path -LiteralPath $root) {
+        Write-Warning "Drive ${letter}: still present after dismount (exit=$code). Process holding a handle?"
+    } else {
+        Write-Host "Drive ${letter}: dismounted."
+    }
+}
+
 # ---- dispatch ----
 if ($UninstallStartup -and -not $Disable) {
     Uninstall-StartupTask
     return
 }
 
-if (-not ($Status -or $Enable -or $Disable -or $Ensure -or $TryCreateRamDisk -or $Watch -or $RingOnce -or $InstallStartup)) {
+if (-not ($Status -or $Enable -or $Disable -or $Ensure -or $TryCreateRamDisk -or $DismountRamDisk -or $Watch -or $RingOnce -or $InstallStartup)) {
     $Status = $true
 }
 
@@ -640,3 +689,5 @@ if ($Watch) {
 }
 
 if ($Disable) { Disable-RamLogs }
+
+if ($DismountRamDisk) { Dismount-RamDisk }

@@ -48,11 +48,7 @@ fn rpc(req: Request) -> Result<Response, String> {
 }
 
 /// Long ops (deploy winget/RAM disk) need multi-minute read timeout.
-fn rpc_timeout(
-    req: Request,
-    connect: Duration,
-    read: Duration,
-) -> Result<Response, String> {
+fn rpc_timeout(req: Request, connect: Duration, read: Duration) -> Result<Response, String> {
     let mut s = TcpStream::connect_timeout(
         &IPC_ADDR
             .parse::<std::net::SocketAddr>()
@@ -116,6 +112,48 @@ fn find_daemon() -> Option<PathBuf> {
     v.into_iter().find(|p| p.is_file())
 }
 
+/// tools/exp-write-hook scripts (repo or next to release binary)
+fn find_exp_hook_dir() -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            cands.push(d.join("tools").join("exp-write-hook"));
+            cands.push(d.join("exp-write-hook"));
+            cands.push(
+                d.join("..")
+                    .join("..")
+                    .join("..")
+                    .join("tools")
+                    .join("exp-write-hook"),
+            );
+        }
+    }
+    let m = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    cands.push(
+        m.join("..")
+            .join("..")
+            .join("..")
+            .join("tools")
+            .join("exp-write-hook"),
+    );
+    cands.push(m.join("..").join("..").join("tools").join("exp-write-hook"));
+    cands
+        .into_iter()
+        .find(|p| p.join("run-silent-drop.ps1").is_file())
+}
+
+fn which_pwsh() -> String {
+    for c in [
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
+    ] {
+        if Path::new(c).is_file() {
+            return c.to_string();
+        }
+    }
+    "pwsh.exe".into()
+}
+
 fn human_alert(raw: &str) -> (String, String) {
     let kind = if raw.contains("WRITE") {
         "写盘"
@@ -124,38 +162,63 @@ fn human_alert(raw: &str) -> (String, String) {
     } else {
         "告警"
     };
+    let dur = int_after(raw, "dur=");
+    // New per-app format: "WRITE procname(pid)=X.X MB/s（持续期均值） 全盘w=... r=... ..."
+    //   → culprit string is between {kind} and " 全盘".
+    let culprit = raw.find(" 全盘").and_then(|end| {
+        let after_kind = raw.find(' ').map(|s| s + 1).unwrap_or(0);
+        if after_kind < end {
+            Some(raw[after_kind..end].to_string())
+        } else {
+            None
+        }
+    });
     let w = num_after(raw, "w=");
     let r = num_after(raw, "r=");
     let iops = num_after(raw, "iops=");
-    let dur = int_after(raw, "dur=");
-    let mut parts = vec![kind.to_string()];
-    if let Some(x) = w {
-        parts.push(format!("写 {x:.1} MB/s"));
-    }
-    if let Some(x) = r {
-        parts.push(format!("读 {x:.1} MB/s"));
-    }
-    if let Some(x) = iops {
-        if x > 0.0 {
-            parts.push(format!("IOPS {x:.0}"));
+
+    let mut head = if let Some(ref c) = culprit {
+        format!("{kind} · {c}")
+    } else {
+        let mut parts = vec![kind.to_string()];
+        if let Some(x) = w {
+            parts.push(format!("全盘写 {x:.1} MB/s"));
         }
-    }
+        if let Some(x) = r {
+            parts.push(format!("全盘读 {x:.1} MB/s"));
+        }
+        if let Some(x) = iops {
+            if x > 0.0 {
+                parts.push(format!("IOPS {x:.0}"));
+            }
+        }
+        parts.join(" · ")
+    };
     if let Some(d) = dur {
-        parts.push(format!("持续 {d}s"));
+        head = format!("{head} · 持续 {d}s");
     }
-    let head = parts.join(" · ");
-    let detail = raw
-        .split("top=")
-        .nth(1)
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "—".into());
+    let detail = if let Some(c) = &culprit {
+        let mut d = c.clone();
+        if let Some(x) = w {
+            d.push_str(&format!("\n全盘写 {x:.1} MB/s"));
+        }
+        if let Some(x) = r {
+            d.push_str(&format!("\n全盘读 {x:.1} MB/s"));
+        }
+        d
+    } else {
+        raw.split("top=")
+            .nth(1)
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "—".into())
+    };
     (head, detail)
 }
 
@@ -176,6 +239,63 @@ fn int_after(s: &str, k: &str) -> Option<u32> {
         .collect::<String>()
         .parse()
         .ok()
+}
+
+/// Extract (name, pid, rate MB/s) from the per-app alert raw string:
+///   "WRITE procName(pid)=X.X MB/s（持续期均值） 全盘w=..."
+/// Returns None fields when not a per-app alert.
+fn parse_culprit(raw: &str) -> (Option<String>, Option<u32>, Option<f64>) {
+    let after_kind = raw.find(' ').map(|s| s + 1).unwrap_or(0);
+    let end = raw
+        .find(" 全盘")
+        .or_else(|| raw.find(" dur="))
+        .unwrap_or(raw.len());
+    if after_kind >= end {
+        return (None, None, None);
+    }
+    let seg = &raw[after_kind..end];
+    // seg = "procName(pid)=X.X MB/s（持续期均值）" or "procName=X.X MB/s（...）" (legacy)
+    let rate = seg.find('=').and_then(|eq| {
+        let tail = &seg[eq + 1..];
+        tail.chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+            .collect::<String>()
+            .parse::<f64>()
+            .ok()
+    });
+    let (name, pid) = if let Some(p) = seg.find('(') {
+        let n = seg[..p].to_string();
+        // pid up to ')'
+        let pid_s = &seg[p + 1..];
+        let pid = pid_s
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse::<u32>()
+            .ok();
+        (Some(n), pid)
+    } else if let Some(eq) = seg.find('=') {
+        (Some(seg[..eq].to_string()), None)
+    } else {
+        (Some(seg.to_string()), None)
+    };
+    (name, pid, rate)
+}
+
+fn sanitize_proc_name(proc: &str) -> String {
+    proc.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect()
+}
+
+fn urlenc_lite(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
+            _ => format!("%{:02X}", c as u8),
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -214,6 +334,7 @@ struct App {
     note: String,
     ask_deploy_protect: bool,
     ask_undeploy_protect: bool,
+    ask_dismount_ram: bool,
     deploy_busy: bool,
     codex_note: String,
     codex_note_err: bool,
@@ -228,7 +349,12 @@ struct App {
     daemon_job_busy: bool,
     daemon_job_started: Option<Instant>,
     /// Background DeployCodexProtect (winget can take minutes — must not block UI thread)
+    /// Tuple is (is_undo_job, response). For DismountRamDisk we use the same channel
+    /// but set `dismount_busy` so the completion handling differs.
     protect_job_rx: Option<Receiver<(bool, Result<Response, String>)>>,
+    dismount_busy: bool,
+    hook_note: String,
+    hook_err: bool,
     hist: VecDeque<Sample>,
     series_w: Vec<String>,
     series_r: Vec<String>,
@@ -266,6 +392,7 @@ impl Default for App {
             note: String::new(),
             ask_deploy_protect: false,
             ask_undeploy_protect: false,
+            ask_dismount_ram: false,
             deploy_busy: false,
             codex_note: String::new(),
             codex_note_err: false,
@@ -277,6 +404,9 @@ impl Default for App {
             daemon_job_busy: false,
             daemon_job_started: None,
             protect_job_rx: None,
+            dismount_busy: false,
+            hook_note: String::new(),
+            hook_err: false,
             cfg,
             hist: VecDeque::with_capacity(HIST + 2),
             series_w: Vec::new(),
@@ -348,12 +478,12 @@ fn build_tray(show: &MenuItem, quit: &MenuItem) -> Option<TrayIcon> {
 }
 
 #[cfg(windows)]
-fn show_user_toast(title: &str, body: &str) {
+fn show_user_toast(title: &str, body_lines: &[String], buttons: &[(String, String)]) {
     use std::sync::Once;
     use windows::core::HSTRING;
     use windows::Data::Xml::Dom::XmlDocument;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
     const AUMID: &str = "ACDF.App";
     static INIT: Once = Once::new();
@@ -380,49 +510,93 @@ fn show_user_toast(title: &str, body: &str) {
     });
 
     fn esc(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+        // Build XML-escaped string using char codes to avoid touching raw entities.
+        let amp = char::from_u32(0x26).unwrap(); // &
+        let semi = ';';
+        let mut o = String::with_capacity(s.len() + 8);
+        for c in s.chars() {
+            match c {
+                '&' => {
+                    o.push(amp);
+                    o.push_str("amp");
+                    o.push(semi);
+                }
+                '<' => {
+                    o.push(amp);
+                    o.push_str("lt");
+                    o.push(semi);
+                }
+                '>' => {
+                    o.push(amp);
+                    o.push_str("gt");
+                    o.push(semi);
+                }
+                '"' => {
+                    o.push(amp);
+                    o.push_str("quot");
+                    o.push(semi);
+                }
+                '\'' => {
+                    o.push(amp);
+                    o.push_str("apos");
+                    o.push(semi);
+                }
+                _ => o.push(c),
+            }
+        }
+        o
     }
     let title = esc(title);
-    let mut lines: Vec<String> = body
-        .lines()
+    let lines: Vec<String> = body_lines
+        .iter()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
-        .take(2)
-        .map(esc)
+        .take(3)
+        .map(|l| esc(l))
         .collect();
-    while lines.len() < 2 {
-        lines.push(String::new());
+    let mut text_xml = String::new();
+    text_xml.push_str(&format!("<text>{title}</text>"));
+    for l in &lines {
+        text_xml.push_str(&format!("<text>{l}</text>"));
     }
+    let actions_xml = if buttons.is_empty() {
+        String::new()
+    } else {
+        let mut a = String::from("<actions>");
+        for (label, arg) in buttons.iter().take(5) {
+            // activationType="protocol" so the registered diskwatch:// handler fires.
+            a.push_str(&format!(
+                r#"<action content="{}" arguments="{}" activationType="protocol"/>"#,
+                esc(label),
+                esc(arg)
+            ));
+        }
+        a.push_str("</actions>");
+        a
+    };
     let xml = format!(
         r#"<?xml version="1.0"?>
-<toast>
+<toast activationType="protocol">
   <visual>
     <binding template="ToastGeneric">
-      <text>{title}</text>
-      <text>{l0}</text>
-      <text>{l1}</text>
+      {text_xml}
     </binding>
   </visual>
-</toast>"#,
-        l0 = lines[0],
-        l1 = lines[1],
+  {actions_xml}
+</toast>"#
     );
     let _ = (|| -> windows::core::Result<()> {
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(xml))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
-        let notifier =
-            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?;
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?;
         notifier.Show(&toast)?;
         Ok(())
     })();
 }
 
 #[cfg(not(windows))]
-fn show_user_toast(_title: &str, _body: &str) {}
+fn show_user_toast(_title: &str, _body_lines: &[String], _buttons: &[(String, String)]) {}
 
 fn fmt_clock(unix: f64) -> String {
     let secs = unix.floor() as i64;
@@ -479,12 +653,7 @@ impl App {
         });
         // Drop anything older than the sliding window (lazy keep)
         let cut = t_unix - WINDOW_SEC;
-        while self
-            .hist
-            .front()
-            .map(|p| p.t_unix < cut)
-            .unwrap_or(false)
-        {
+        while self.hist.front().map(|p| p.t_unix < cut).unwrap_or(false) {
             self.hist.pop_front();
         }
         while self.hist.len() > HIST {
@@ -495,16 +664,78 @@ impl App {
         if let Some(raw) = &s.last_alert {
             if self.last_raw.as_ref() != Some(raw) {
                 let (head, detail) = human_alert(raw);
-                // User-session toast (elevated daemon often cannot show toasts)
-                let title = if raw.contains("WRITE") {
-                    "高频写盘"
+                let is_write = raw.contains("WRITE");
+                let title = if is_write {
+                    "单应用高频写盘"
                 } else if raw.contains("READ") {
-                    "扫盘"
+                    "单应用扫盘"
                 } else {
                     "ACDF 告警"
                 };
-                let body = format!("{head}\n{detail}");
-                show_user_toast(title, &body);
+                // Body: one concise summary line + culprit detail line, no duplicate.
+                // Split culprit from full-disk aggregate in the new format:
+                //   "WRITE procName(pid)=X.X MB/s（持续期均值） 全盘w=... r=... iops=... dur=Ns"
+                let (culprit_name, culprit_pid, culprit_rate) = parse_culprit(raw);
+                let dur = int_after(raw, "dur=").unwrap_or(0);
+                let mut body_lines: Vec<String> = Vec::new();
+                if let (Some(n), Some(r)) = (culprit_name.as_ref(), culprit_rate) {
+                    let head_line = if is_write {
+                        format!("{n} 写 {r:.1} MB/s · 持续 {dur}s")
+                    } else {
+                        format!("{n} 读 {r:.1} MB/s · 持续 {dur}s")
+                    };
+                    body_lines.push(head_line);
+                    if let Some(w) = num_after(raw, "w=") {
+                        if w > 0.0 {
+                            body_lines.push(format!("全盘写 {w:.1} MB/s"));
+                        }
+                    }
+                    if let Some(r2) = num_after(raw, "r=") {
+                        if r2 > 0.0 {
+                            body_lines.push(format!("全盘读 {r2:.1} MB/s"));
+                        }
+                    }
+                } else {
+                    body_lines.push(head.clone());
+                    body_lines.push(detail.replace('\n', " · "));
+                }
+
+                // Buttons: 加白 (if culprit not already in whitelist) + 杀进程 (if pid>0)
+                let wl: Vec<String> = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.whitelist.clone())
+                    .unwrap_or_default();
+                let mut buttons: Vec<(String, String)> = Vec::new();
+                if let Some(n) = culprit_name.as_ref() {
+                    if !wl.iter().any(|w| w.eq_ignore_ascii_case(n)) {
+                        // diskwatch://whitelist?proc=<name>
+                        let safe = sanitize_proc_name(n);
+                        if !safe.is_empty() {
+                            buttons.push((
+                                format!("加白: {safe}"),
+                                format!("diskwatch://whitelist?proc={safe}"),
+                            ));
+                        }
+                    }
+                }
+                if let Some(pid) = culprit_pid {
+                    if pid > 0 {
+                        let n = culprit_name.clone().unwrap_or_default();
+                        let safe = sanitize_proc_name(&n);
+                        let arg = format!("diskwatch://kill?pid={pid}&name={}", urlenc_lite(&safe));
+                        buttons.push((
+                            if safe.is_empty() {
+                                format!("杀进程: {pid}")
+                            } else {
+                                format!("杀进程: {safe}")
+                            },
+                            arg,
+                        ));
+                    }
+                }
+
+                show_user_toast(title, &body_lines, &buttons);
                 self.alerts.push_front(AlertRow {
                     head,
                     detail,
@@ -814,10 +1045,7 @@ impl App {
                             )
                         }
                     } else {
-                        (
-                            "ETW 已关闭".into(),
-                            "已改回普通用户自启".into(),
-                        )
+                        ("ETW 已关闭".into(), "已改回普通用户自启".into())
                     }
                 }
                 Some(line) if line.starts_with("ERR|") => {
@@ -992,10 +1220,7 @@ try {{
 }}
 "#
     );
-    let path = std::env::temp_dir().join(format!(
-        "acdf-etw-setup-{}.ps1",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("acdf-etw-setup-{}.ps1", std::process::id()));
     std::fs::write(&path, body).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -1088,10 +1313,7 @@ fn card() -> Frame {
 }
 
 fn btn(ui: &mut egui::Ui, t: &str) -> egui::Response {
-    ui.add_sized(
-        [96.0, 32.0],
-        egui::Button::new(RichText::new(t).size(13.0)),
-    )
+    ui.add_sized([96.0, 32.0], egui::Button::new(RichText::new(t).size(13.0)))
 }
 
 fn btn_pri(ui: &mut egui::Ui, t: &str) -> egui::Response {
@@ -1153,8 +1375,7 @@ fn rank_list_card(
             });
             let track_w = ui.available_width().max(8.0);
             let frac = (*mb / max_v).clamp(0.0, 1.0) as f32;
-            let (track, _) =
-                ui.allocate_exact_size(Vec2::new(track_w, 5.0), egui::Sense::hover());
+            let (track, _) = ui.allocate_exact_size(Vec2::new(track_w, 5.0), egui::Sense::hover());
             ui.painter()
                 .rect_filled(track, 2.0, Color32::from_rgb(244, 244, 245));
             let fill = egui::Rect::from_min_size(
@@ -1175,8 +1396,7 @@ fn legend_row(ui: &mut egui::Ui, lines: &[(Color32, String, Vec<[f64; 2]>)]) {
         for (color, name, _) in lines {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 3.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, 1.0, *color);
+                ui.painter().rect_filled(rect, 1.0, *color);
                 ui.label(RichText::new(name).size(12.0).color(MUTED));
             });
         }
@@ -1576,20 +1796,13 @@ impl App {
                 "磁盘吞吐",
                 &format!("从启动起最多 {} 秒 · 满窗后左滚", WINDOW_SEC as u32),
             );
-            let w_line: Vec<[f64; 2]> = self
-                .hist
-                .iter()
-                .map(|p| [p.t_unix, p.write_mb])
-                .collect();
+            let w_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t_unix, p.write_mb]).collect();
             let r_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t_unix, p.read_mb]).collect();
             plot_time(
                 ui,
                 "disk",
                 chart_h,
-                vec![
-                    (RED, "写盘".into(), w_line),
-                    (BLUE, "读盘".into(), r_line),
-                ],
+                vec![(RED, "写盘".into(), w_line), (BLUE, "读盘".into(), r_line)],
                 "MB/s",
             );
         });
@@ -1597,7 +1810,12 @@ impl App {
         ui.add_space(12.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "进程写盘", "Top 写盘 · 固定时间窗");
+            let (title, sub) = if s.etw_active {
+                ("进程写盘", "ETW 实际磁盘 I/O · 固定时间窗")
+            } else {
+                ("进程 I/O 候选", "PDH 逻辑写 I/O · 非物理盘字节")
+            };
+            section_title(ui, title, sub);
             let lines: Vec<_> = self
                 .series_w
                 .iter()
@@ -1621,7 +1839,12 @@ impl App {
         ui.add_space(12.0);
 
         card().show(ui, |ui| {
-            section_title(ui, "进程读盘", "Top 读盘 · 固定时间窗");
+            let (title, sub) = if s.etw_active {
+                ("进程读盘", "ETW 实际磁盘 I/O · 固定时间窗")
+            } else {
+                ("进程 I/O 候选", "PDH 逻辑读 I/O · 非物理盘字节")
+            };
+            section_title(ui, title, sub);
             let names = if self.series_r.is_empty() {
                 self.series_w.clone()
             } else {
@@ -1677,7 +1900,12 @@ impl App {
     fn panel_procs(&self, ui: &mut egui::Ui, s: &StatusSnapshot) {
         card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            section_title(ui, "当前进程", "");
+            let (title, sub) = if s.etw_active {
+                ("当前磁盘进程", "ETW 实际字节")
+            } else {
+                ("当前 I/O 候选", "PDH 逻辑 I/O")
+            };
+            section_title(ui, title, sub);
             egui::Grid::new("proc")
                 .num_columns(4)
                 .spacing([10.0, 6.0])
@@ -1756,6 +1984,21 @@ impl App {
     }
 
     fn page_rank(&mut self, ui: &mut egui::Ui) {
+        let etw_exact = self
+            .status
+            .as_ref()
+            .map(|status| status.etw_active)
+            .unwrap_or(false);
+        let rank_note = if etw_exact {
+            "物理盘累计 · 进程=ETW 内核 DiskIO 精确归因"
+        } else {
+            "物理盘累计 · 进程=保守估算（其余计入未归因）"
+        };
+        let rank_sub = if etw_exact {
+            "ETW 累计"
+        } else {
+            "保守估算"
+        };
         ui.horizontal(|ui| {
             if btn(ui, "清零累计").clicked() {
                 match rpc(Request::RankReset) {
@@ -1773,13 +2016,7 @@ impl App {
                 self.last_rank_poll = Instant::now() - Duration::from_secs(30);
             }
             ui.add_space(12.0);
-            ui.label(
-                RichText::new(
-                    "物理盘累计 · 进程=按 Top 速率分摊物理盘份额（非 Process IO 原值）",
-                )
-                .size(12.0)
-                .color(MUTED),
-            );
+            ui.label(RichText::new(rank_note).size(12.0).color(MUTED));
         });
         ui.add_space(12.0);
 
@@ -1794,6 +2031,11 @@ impl App {
                             .strong()
                             .color(RED),
                     );
+                    ui.label(
+                        RichText::new(format!("未归因 {}", fmt_mb(self.rank.unattributed_w_mb)))
+                            .size(12.0)
+                            .color(MUTED),
+                    );
                 });
             });
             cols[1].push_id("kpi_r", |ui| {
@@ -1805,6 +2047,11 @@ impl App {
                             .size(22.0)
                             .strong()
                             .color(BLUE),
+                    );
+                    ui.label(
+                        RichText::new(format!("未归因 {}", fmt_mb(self.rank.unattributed_r_mb)))
+                            .size(12.0)
+                            .color(MUTED),
                     );
                 });
             });
@@ -1831,10 +2078,10 @@ impl App {
         // Two side-by-side cards via columns (avoids horizontal+height0 stacking)
         ui.columns(2, |cols| {
             cols[0].push_id("rank_w", |ui| {
-                rank_list_card(ui, "写盘排行", "累计写量", &writers, max_w, RED);
+                rank_list_card(ui, "写盘排行", rank_sub, &writers, max_w, RED);
             });
             cols[1].push_id("rank_r", |ui| {
-                rank_list_card(ui, "读盘排行", "累计读量", &readers, max_r, BLUE);
+                rank_list_card(ui, "读盘排行", rank_sub, &readers, max_r, BLUE);
             });
         });
     }
@@ -1845,7 +2092,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [240.0, 32.0],
-                    egui::TextEdit::singleline(&mut self.wl_input).hint_text("输入进程名，例如 chrome"),
+                    egui::TextEdit::singleline(&mut self.wl_input)
+                        .hint_text("输入进程名，例如 chrome"),
                 );
                 ui.add_space(8.0);
                 if btn_pri(ui, "添加").clicked() && !self.wl_input.trim().is_empty() {
@@ -1881,7 +2129,11 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(28.0);
                     ui.label(RichText::new("白名单为空").size(14.0).color(MUTED));
-                    ui.label(RichText::new("添加后，对应进程的告警将被静默").size(12.0).color(MUTED));
+                    ui.label(
+                        RichText::new("添加后，对应进程的告警将被静默")
+                            .size(12.0)
+                            .color(MUTED),
+                    );
                 });
             } else {
                 egui::Grid::new("wl")
@@ -1897,7 +2149,10 @@ impl App {
                         for (i, n) in names.iter().enumerate() {
                             ui.label(RichText::new(format!("{}", i + 1)).size(12.0).color(MUTED));
                             ui.label(RichText::new(n).size(14.0));
-                            if ui.add_sized([72.0, 28.0], egui::Button::new("移除")).clicked() {
+                            if ui
+                                .add_sized([72.0, 28.0], egui::Button::new("移除"))
+                                .clicked()
+                            {
                                 let _ = rpc(Request::WhitelistRemove { name: n.clone() });
                                 self.last_poll = Instant::now() - Duration::from_secs(5);
                             }
@@ -1978,9 +2233,11 @@ impl App {
             });
             ui.add_space(12.0);
             ui.label(
-                RichText::new("只把 logs_*.sqlite 链到真内存盘，减少 SSD 擦写；并包装 codex 启动。")
-                    .size(12.0)
-                    .color(MUTED),
+                RichText::new(
+                    "只把 logs_*.sqlite 链到真内存盘，减少 SSD 擦写；并包装 codex 启动。",
+                )
+                .size(12.0)
+                .color(MUTED),
             );
             ui.label(
                 RichText::new("建盘会弹 UAC，必须点「是」。请先关掉所有 Codex。")
@@ -2005,6 +2262,14 @@ impl App {
                 if btn(ui, "撤销").clicked() && !self.deploy_busy {
                     self.ask_undeploy_protect = true;
                 }
+                ui.add_space(8.0);
+                let dismount_label = if self.dismount_busy { "卸盘中…" } else { "卸下内存盘" };
+                let dismount_enabled = !self.deploy_busy && !self.dismount_busy && ram_drive;
+                ui.add_enabled_ui(dismount_enabled, |ui| {
+                    if btn(ui, dismount_label).clicked() {
+                        self.ask_dismount_ram = true;
+                    }
+                });
             });
             if !self.codex_note.is_empty() {
                 ui.add_space(12.0);
@@ -2049,6 +2314,139 @@ impl App {
                 }
             }
         });
+
+        ui.add_space(14.0);
+        // --- ACDF guardian: daemon-controlled, Frida remains isolated in its worker. ---
+        card().show(ui, |ui| {
+            section_title(ui, "ACDF 守护器", "自动覆盖全部 Codex · 独立进程");
+            ui.label(
+                RichText::new("实验模式：对 .codex\\logs_*.sqlite* 写入返回假成功；SQLite 多进程可能临时出现 I/O 错误。")
+                    .size(12.0)
+                    .color(AMBER),
+            );
+            let guardian = self.status.as_ref().map(|s| s.guardian.clone()).unwrap_or_default();
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let total = guardian.codex_pids.len();
+                let covered = guardian.attached_pids.len();
+                let (text, color) = if guardian.enabled && guardian.running && total == 0 {
+                    ("运行中 · 等待 Codex".to_string(), GREEN)
+                } else if guardian.enabled && guardian.running && covered == total {
+                    (format!("已覆盖 {covered}/{total} 个 Codex"), GREEN)
+                } else if guardian.enabled && guardian.running {
+                    (format!("正在覆盖 {covered}/{total} 个 Codex"), AMBER)
+                } else if guardian.enabled {
+                    ("已启用 · guardian 未运行".to_string(), RED)
+                } else {
+                    ("未启用".to_string(), MUTED)
+                };
+                ui.label(RichText::new(text).size(12.0).color(color));
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!(
+                    "累计阻止主机写调用 {} 次 · {:.2} MiB\n抑制刷新 {} 次 · 匹配句柄 {} 次 · 挂载会话 {} 次\n当前跟踪 {} 个句柄（这些数字不是 SSD 物理 NAND 擦除次数）",
+                    guardian.dropped_write_calls,
+                    guardian.dropped_bytes as f64 / 1048576.0,
+                    guardian.suppressed_flush_calls,
+                    guardian.matched_handles,
+                    guardian.attach_sessions,
+                    guardian.tracked_handles,
+                ))
+                .size(13.0)
+                .color(TEXT),
+            );
+            if let Some(error) = guardian.last_error.as_deref() {
+                ui.add_space(6.0);
+                ui.label(RichText::new(error).size(11.0).color(RED));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if guardian.enabled {
+                    if btn(ui, "停止 ACDF 守护器").clicked() {
+                        self.set_guardian(false);
+                    }
+                } else if btn_pri(ui, "启用 ACDF 守护器").clicked() {
+                    self.set_guardian(true);
+                }
+                ui.add_space(8.0);
+                if btn(ui, "监视 logs 大小").clicked() {
+                    self.start_measure_logs();
+                }
+                ui.add_space(8.0);
+                if btn(ui, "打开实验目录").clicked() {
+                    if let Some(dir) = find_exp_hook_dir() {
+                        let _ = Command::new("explorer").arg(dir.to_string_lossy().as_ref()).spawn();
+                    } else {
+                        self.hook_err = true;
+                        self.hook_note =
+                            "找不到 tools/exp-write-hook（请从 DiskWatch 源码树运行 GUI）".into();
+                    }
+                }
+            });
+            if !self.hook_note.is_empty() {
+                ui.add_space(10.0);
+                let col = if self.hook_err { RED } else { GREEN };
+                ui.label(RichText::new(&self.hook_note).size(12.0).color(col));
+            }
+        });
+    }
+
+    fn set_guardian(&mut self, enabled: bool) {
+        match rpc(Request::SetGuardian { enabled }) {
+            Ok(response) if response.ok => {
+                self.hook_err = false;
+                self.cfg.codex_hook_enabled = enabled;
+                self.settings.codex_hook_enabled = enabled;
+                self.hook_note = if enabled {
+                    "ACDF 守护器已启用；daemon 将自动覆盖全部 Codex。".into()
+                } else {
+                    "ACDF 守护器已停止。".into()
+                };
+                self.last_poll = Instant::now() - Duration::from_secs(5);
+            }
+            Ok(response) => {
+                self.hook_err = true;
+                self.hook_note = response.error.unwrap_or_else(|| "daemon 拒绝请求".into());
+            }
+            Err(error) => {
+                self.hook_err = true;
+                self.hook_note = format!("无法控制 guardian: {error}");
+            }
+        }
+    }
+
+    fn start_measure_logs(&mut self) {
+        let Some(dir) = find_exp_hook_dir() else {
+            self.hook_err = true;
+            self.hook_note = "找不到 exp-write-hook".into();
+            return;
+        };
+        let script = dir.join("measure-logs.ps1");
+        let pwsh = which_pwsh();
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(&pwsh);
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            script.to_string_lossy().as_ref(),
+            "-Watch",
+        ]);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0000_0010);
+        match cmd.spawn() {
+            Ok(_) => {
+                self.hook_err = false;
+                self.hook_note = "已打开 logs 大小监视窗口（-Watch）。".into();
+            }
+            Err(e) => {
+                self.hook_err = true;
+                self.hook_note = format!("监视启动失败: {e}");
+            }
+        }
     }
 
     fn load_settings_from_daemon(&mut self) {
@@ -2084,12 +2482,8 @@ impl App {
         self.settings.cooldown_sec = self.settings.cooldown_sec.max(5);
 
         let etw_changed = self.settings.etw_disk != self.cfg.etw_disk;
-        let etw_on_but_dead = self.settings.etw_disk
-            && self
-                .status
-                .as_ref()
-                .map(|s| !s.etw_active)
-                .unwrap_or(true);
+        let etw_on_but_dead =
+            self.settings.etw_disk && self.status.as_ref().map(|s| !s.etw_active).unwrap_or(true);
         let want_etw = self.settings.etw_disk;
 
         match rpc(Request::SaveConfig {
@@ -2267,6 +2661,68 @@ impl App {
                             });
                         });
                     });
+                    ui.add_space(8.0);
+                    card().show(ui, |ui| {
+                        section_title(
+                            ui,
+                            "单应用阈值",
+                            "单个应用持续超标才报警",
+                        );
+                        let mut awb =
+                            (self.settings.app_write_bytes_threshold as f64) / (1024.0 * 1024.0);
+                        let mut arb =
+                            (self.settings.app_read_bytes_threshold as f64) / (1024.0 * 1024.0);
+                        let mut aratio = self.settings.app_read_write_ratio as f32;
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("单写").size(12.0).color(MUTED));
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut awb, 0.2..=50.0).suffix(" MB/s"),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.app_write_bytes_threshold =
+                                        (awb * 1024.0 * 1024.0).round() as u64;
+                                    dirty = true;
+                                }
+                            });
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("单读").size(12.0).color(MUTED));
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut arb, 1.0..=500.0).suffix(" MB/s"),
+                                    )
+                                    .changed()
+                                {
+                                    self.settings.app_read_bytes_threshold =
+                                        (arb * 1024.0 * 1024.0).round() as u64;
+                                    dirty = true;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("读/写比").size(12.0).color(MUTED));
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut aratio, 1.0..=20.0)
+                                        .min_decimals(1)
+                                        .max_decimals(1),
+                                )
+                                .changed()
+                            {
+                                self.settings.app_read_write_ratio = f64::from(aratio);
+                                dirty = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("告警显示该应用持续期平均速度；持续秒数沿用上面的「持续」设置。")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    });
                 },
             );
 
@@ -2362,10 +2818,7 @@ impl App {
             ui.add_space(12.0);
             ui.label(format!("服务地址  {IPC_ADDR}"));
             ui.label(format!("数据目录  {}", self.cfg.data_dir.display()));
-            ui.label(format!(
-                "采样  {} ms",
-                self.cfg.sample_period_ms()
-            ));
+            ui.label(format!("采样  {} ms", self.cfg.sample_period_ms()));
             if let Some(s) = &self.status {
                 ui.add_space(6.0);
                 let etw = if s.etw_active {
@@ -2416,6 +2869,26 @@ impl App {
         });
     }
 
+    fn start_dismount_job(&mut self) {
+        if self.dismount_busy || self.deploy_busy {
+            return;
+        }
+        self.dismount_busy = true;
+        self.codex_note_err = false;
+        self.codex_note = "正在卸下内存盘…".into();
+        let (tx, rx) = mpsc::channel();
+        self.protect_job_rx = Some(rx);
+        thread::spawn(move || {
+            // dismount generally < 10s; allow generous buffer for slow driver IO
+            let r = rpc_timeout(
+                Request::DismountRamDisk,
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+            );
+            let _ = tx.send((false, r));
+        });
+    }
+
     fn poll_protect_job(&mut self) {
         let Some(rx) = self.protect_job_rx.as_ref() else {
             return;
@@ -2423,19 +2896,25 @@ impl App {
         match rx.try_recv() {
             Ok((undo, res)) => {
                 self.protect_job_rx = None;
+                let was_dismount = self.dismount_busy;
                 self.deploy_busy = false;
+                self.dismount_busy = false;
                 match res {
                     Ok(r) if r.ok => {
                         self.codex_note_err = false;
                         self.codex_note = r.message.unwrap_or_else(|| {
-                            if undo {
+                            if was_dismount {
+                                "已卸下内存盘".into()
+                            } else if undo {
                                 "已撤销".into()
                             } else {
                                 "防护已部署".into()
                             }
                         });
-                        self.cfg.codex_logs_ram = !undo;
-                        let _ = self.cfg.save();
+                        if !was_dismount {
+                            self.cfg.codex_logs_ram = !undo;
+                            let _ = self.cfg.save();
+                        }
                     }
                     Ok(r) => {
                         self.codex_note_err = true;
@@ -2443,8 +2922,9 @@ impl App {
                     }
                     Err(e) => {
                         self.codex_note_err = true;
+                        let log_name = if was_dismount { "last-dismount.log" } else { "last-deploy.log" };
                         self.codex_note = format!(
-                            "{e}\n\n提示: daemon 需在听 17865；部署很慢时请等 UAC，勿连点。\n完整日志: %LOCALAPPDATA%\\ACDF\\last-deploy.log"
+                            "{e}\n\n提示: daemon 需在听 17865；操作很慢时请等 UAC，勿连点。\n完整日志: %LOCALAPPDATA%\\ACDF\\{log_name}"
                         );
                     }
                 }
@@ -2454,8 +2934,9 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 self.protect_job_rx = None;
                 self.deploy_busy = false;
+                self.dismount_busy = false;
                 self.codex_note_err = true;
-                self.codex_note = "部署线程异常退出".into();
+                self.codex_note = "后台线程异常退出".into();
             }
         }
     }
@@ -2505,6 +2986,27 @@ impl App {
                             self.start_protect_job(true);
                         }
                     });
+                });
+        }
+        if self.ask_dismount_ram {
+            egui::Window::new("卸下内存盘")
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(420.0);
+                    ui.label("立刻卸下 R: 内存盘。盘上数据将丢失（RAM 盘是易失的）。");
+                            ui.label("logs_*.sqlite 的软链接不会被改动：若未被「撤销」还原，盘挂了之后链接会悬空，直到下次「重新部署」自动重建。");
+                            ui.label("如需同时恢复 logs 落盘到 SSD，请改用「撤销」按钮。");
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if btn(ui, "取消").clicked() {
+                                    self.ask_dismount_ram = false;
+                                }
+                                if btn_pri(ui, "确认卸下").clicked() {
+                                    self.ask_dismount_ram = false;
+                                    self.start_dismount_job();
+                                }
+                            });
                 });
         }
     }

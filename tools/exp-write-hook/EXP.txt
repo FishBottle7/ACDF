@@ -1,0 +1,80 @@
+ACDF guardian / Frida silent-drop experiment
+============================================
+
+Purpose
+-------
+Intercept writes to Codex .codex\logs_*.sqlite* files and report the avoided
+host write calls and requested bytes. state_*, goals_* and memories_* are never
+matched.
+
+Normal control path
+-------------------
+1) Start acdf-daemon.exe.
+2) Enable the isolated worker:
+     acdf.exe guardian on
+3) Inspect coverage and counters:
+     acdf.exe guardian status
+4) Disable it:
+     acdf.exe guardian off
+
+The GUI uses the same daemon IPC. acdf-guardian.exe discovers current and future
+native codex.exe processes, owns one Frida child per PID, and reports aggregate
+status to the daemon. Frida children are placed in a Windows kill-on-close Job
+Object, so force-ending the guardian also detaches every injected session.
+
+Legacy direct launcher
+----------------------
+run-silent-drop.ps1 now enables the daemon guardian by default. A direct
+single-PID session requires an explicit unsafe flag:
+
+  pwsh -File tools\exp-write-hook\run-silent-drop.ps1 -UnsafeDirect
+
+Do not leave that mode running when another Codex process starts. It was the
+cause of a reproduced SQLite 522 (SQLITE_IOERR_SHORT_READ) startup failure: one
+process updated shared WAL/SHM state while its corresponding writes were being
+dropped. Stopping the stale Frida session and hooked writer restored consistency;
+PRAGMA quick_check then returned ok.
+
+Counter meanings
+----------------
+tracked       Matching file handles currently tracked across active sessions.
+creates       Unique matching handle discoveries (CreateFile/NtCreateFile and
+              handles seeded during late attachment). The daemon persists the
+              cumulative value as matched_handles.
+drops         WriteFile/WriteFileEx/NtWriteFile calls returned as successful
+              without forwarding the data to the matching file.
+dropMB        Sum of requested bytes in those dropped calls.
+realWrites    Pass-through WriteFile calls observed on untracked handles in the
+              hooked process. It is not a count of all system disk writes.
+flushDrops    FlushFileBuffers/NtFlushBuffersFile calls suppressed for matching
+              handles.
+
+These are intercepted Windows host API calls and byte requests. They are not
+physical SSD writes, NAND program operations, erase cycles, or an SSD lifetime
+estimate. Filesystem caching, write combining and the SSD controller make that
+conversion impossible from this hook.
+
+Measuring file growth
+---------------------
+  pwsh -File tools\exp-write-hook\measure-logs.ps1 -Watch
+
+The total can still change while coverage is incomplete, during guardian attach
+or detach, because an untracked API/path is used, or because another Codex PID is
+not yet attached. Treat flat growth plus rising drops as evidence that the hook
+is active, not as proof of physical NAND writes avoided.
+
+SQLite risk
+-----------
+Silent-drop deliberately violates SQLite durability semantics by reporting a
+successful write without storing the bytes. Log data may be disposable, but a
+new or concurrent Codex process can still fail to open the shared log database.
+If that happens:
+
+  acdf.exe guardian off
+
+Then close the previously hooked Codex process and run:
+
+  codex doctor --summary --no-color
+
+Only logs_*.sqlite* are in scope. Never delete state_*.sqlite as part of this
+experiment.

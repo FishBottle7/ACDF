@@ -15,15 +15,29 @@ pub enum Request {
     Rank,
     RankReset,
     /// GUI one-click: run tools/deploy-codex-protect.ps1 (logs RAM + PATH shim).
-    DeployCodexProtect { undo: bool },
+    DeployCodexProtect {
+        undo: bool,
+    },
+    /// GUI: bare dismount of the RAM volume (no symlink/startup changes).
+    DismountRamDisk,
     GetConfig,
     /// Persist settings; daemon hot-reloads most fields (ETW needs process restart).
-    SaveConfig { config: Config },
+    SaveConfig {
+        config: Config,
+    },
     ReloadWhitelist,
     WhitelistList,
-    WhitelistAdd { name: String },
-    WhitelistRemove { name: String },
+    WhitelistAdd {
+        name: String,
+    },
+    WhitelistRemove {
+        name: String,
+    },
     ReloadConfig,
+    /// Persist the desired guardian state; daemon starts/stops the worker asynchronously.
+    SetGuardian {
+        enabled: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +134,12 @@ pub struct StatusSnapshot {
     pub alert_read_today: u64,
     pub persist_stats: bool,
     pub codex_notify: bool,
+    /// Per-app write alert threshold (B/s), surfaced for GUI display.
+    #[serde(default)]
+    pub app_write_bytes_threshold: u64,
+    /// Per-app read alert threshold (B/s).
+    #[serde(default)]
+    pub app_read_bytes_threshold: u64,
     pub whitelist: Vec<String>,
     pub top_writers: Vec<TopProc>,
     #[serde(default)]
@@ -144,6 +164,29 @@ pub struct StatusSnapshot {
     pub etw_events: u64,
     #[serde(default)]
     pub etw_error: Option<String>,
+    #[serde(default)]
+    pub guardian: GuardianStatus,
+}
+
+/// Daemon-owned view of the isolated `acdf-guardian.exe` worker.
+/// Write counters are host API calls/bytes avoided, never physical NAND erase counts.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct GuardianStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub worker_pid: u32,
+    pub codex_pids: Vec<u32>,
+    pub attached_pids: Vec<u32>,
+    pub attaching_pids: Vec<u32>,
+    pub tracked_handles: u64,
+    pub matched_handles: u64,
+    pub dropped_write_calls: u64,
+    pub dropped_bytes: u64,
+    pub suppressed_flush_calls: u64,
+    pub attach_sessions: u64,
+    pub last_error: Option<String>,
+    pub updated_unix_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

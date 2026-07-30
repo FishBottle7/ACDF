@@ -7,8 +7,8 @@ use std::sync::Once;
 use tracing::warn;
 use windows::core::HSTRING;
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
 const AUMID: &str = "ACDF.App";
 
@@ -134,7 +134,9 @@ pub fn show(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)
             "toast Show failed: {e} — check Focus Assist, elev. session, AUMID registration"
         );
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let p = std::path::PathBuf::from(local).join("ACDF").join("acdf.log");
+            let p = std::path::PathBuf::from(local)
+                .join("ACDF")
+                .join("acdf.log");
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)

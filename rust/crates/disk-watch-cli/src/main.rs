@@ -9,10 +9,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 fn rpc(req: Request) -> Result<Response> {
-    let mut stream =
-        TcpStream::connect_timeout(&IPC_ADDR.parse()?, Duration::from_secs(2)).with_context(
-            || format!("connect {IPC_ADDR} (is disk-watch-daemon running?)"),
-        )?;
+    let mut stream = TcpStream::connect_timeout(&IPC_ADDR.parse()?, Duration::from_secs(2))
+        .with_context(|| format!("connect {IPC_ADDR} (is disk-watch-daemon running?)"))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let line = serde_json::to_string(&req)?;
@@ -53,7 +51,23 @@ fn print_resp(r: &Response) {
             "alerts today: write={} read={}",
             s.alert_write_today, s.alert_read_today
         );
-        println!("persist_stats: {}  codex_notify: {}", s.persist_stats, s.codex_notify);
+        println!(
+            "persist_stats: {}  codex_notify: {}",
+            s.persist_stats, s.codex_notify
+        );
+        println!(
+            "guardian: enabled={} running={} covered={}/{} pid={} dropped_calls={} dropped_mib={:.2}",
+            s.guardian.enabled,
+            s.guardian.running,
+            s.guardian.attached_pids.len(),
+            s.guardian.codex_pids.len(),
+            s.guardian.worker_pid,
+            s.guardian.dropped_write_calls,
+            s.guardian.dropped_bytes as f64 / (1024.0 * 1024.0),
+        );
+        if let Some(error) = &s.guardian.last_error {
+            println!("guardian_error: {error}");
+        }
         if let Some(a) = &s.last_alert {
             println!("last_alert: {a}");
         }
@@ -61,10 +75,7 @@ fn print_resp(r: &Response) {
         if !s.top_writers.is_empty() {
             println!("top_writers:");
             for t in &s.top_writers {
-                println!(
-                    "  {} pid={}  {:.2} MB/s w",
-                    t.name, t.pid, t.write_mb_s
-                );
+                println!("  {} pid={}  {:.2} MB/s w", t.name, t.pid, t.write_mb_s);
             }
         }
     }
@@ -119,9 +130,7 @@ fn run() -> Result<()> {
                     let name = args
                         .next()
                         .ok_or_else(|| anyhow::anyhow!("usage: disk-watch whitelist add NAME"))?;
-                    match rpc(Request::WhitelistAdd {
-                        name: name.clone(),
-                    }) {
+                    match rpc(Request::WhitelistAdd { name: name.clone() }) {
                         Ok(r) => print_resp(&r),
                         Err(_) => {
                             let cfg = Config::load().unwrap_or_default();
@@ -136,9 +145,7 @@ fn run() -> Result<()> {
                     let name = args.next().ok_or_else(|| {
                         anyhow::anyhow!("usage: disk-watch whitelist remove NAME")
                     })?;
-                    match rpc(Request::WhitelistRemove {
-                        name: name.clone(),
-                    }) {
+                    match rpc(Request::WhitelistRemove { name: name.clone() }) {
                         Ok(r) => print_resp(&r),
                         Err(_) => {
                             let cfg = Config::load().unwrap_or_default();
@@ -153,10 +160,20 @@ fn run() -> Result<()> {
             }
         }
         "reload-config" => print_resp(&rpc(Request::ReloadConfig)?),
+        "guardian" => {
+            let sub = args.next().unwrap_or_else(|| "status".into());
+            match sub.as_str() {
+                "on" => print_resp(&rpc(Request::SetGuardian { enabled: true })?),
+                "off" => print_resp(&rpc(Request::SetGuardian { enabled: false })?),
+                "status" => print_resp(&rpc(Request::Status)?),
+                _ => anyhow::bail!("guardian on|off|status"),
+            }
+        }
         "help" | "-h" | "--help" => {
             println!(
                 "ACDF (Anti Codex Disk Fxxk) CLI\n\n\
                  ping | status | reload-config\n\
+                 guardian on|off|status\n\
                  whitelist list|add NAME|remove NAME|reload\n\n\
                  Daemon: disk-watch-daemon (IPC {IPC_ADDR})\n\
                   No process kill. No codex hard shield."

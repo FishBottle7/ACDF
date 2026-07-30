@@ -45,7 +45,10 @@ impl Sampler {
     }
 
     /// One sample tick: collect PDH once, return disk + process rankings.
-    pub fn tick(&mut self, top_n: usize) -> Result<(DiskSnapshot, Vec<ProcessIo>, Vec<ProcessIo>), SamplerError> {
+    pub fn tick(
+        &mut self,
+        top_n: usize,
+    ) -> Result<(DiskSnapshot, Vec<ProcessIo>, Vec<ProcessIo>), SamplerError> {
         #[cfg(windows)]
         {
             self.inner.tick(top_n)

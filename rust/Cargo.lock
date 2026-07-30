@@ -929,6 +929,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-watch-guardian"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "disk-watch-core",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "windows 0.61.3",
+]
+
+[[package]]
 name = "disk-watch-gui"
 version = "0.1.0"
 dependencies = [
