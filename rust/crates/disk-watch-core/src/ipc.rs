@@ -4,8 +4,28 @@
 use crate::config::Config;
 use crate::rank::RankSnapshot;
 use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Read};
 
 pub const IPC_ADDR: &str = "127.0.0.1:17865";
+/// Maximum size of one JSON-line request or response, including the newline.
+pub const IPC_MAX_LINE: usize = 64 * 1024;
+
+/// Read one bounded JSON line from an IPC stream.
+pub fn read_ipc_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+    let mut limited = Read::take(reader, (IPC_MAX_LINE + 1) as u64);
+    let mut line = String::new();
+    let n = limited.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > IPC_MAX_LINE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "IPC line too long",
+        ));
+    }
+    Ok(Some(line))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -134,6 +154,9 @@ pub struct StatusSnapshot {
     pub alert_read_today: u64,
     pub persist_stats: bool,
     pub codex_notify: bool,
+    /// Notifications are suppressed while metrics and history continue.
+    #[serde(default)]
+    pub silent_mode: bool,
     /// Per-app write alert threshold (B/s), surfaced for GUI display.
     #[serde(default)]
     pub app_write_bytes_threshold: u64,
@@ -169,7 +192,9 @@ pub struct StatusSnapshot {
 }
 
 /// Daemon-owned view of the isolated `acdf-guardian.exe` worker.
-/// Write counters are host API calls/bytes avoided, never physical NAND erase counts.
+/// `observed_log_*` aggregates logical INSERT rows/bytes across all attached
+/// Codex processes while the verified SQLite drop trigger was active; it is
+/// not an SSD NAND erase count.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct GuardianStatus {
@@ -185,6 +210,19 @@ pub struct GuardianStatus {
     pub dropped_bytes: u64,
     pub suppressed_flush_calls: u64,
     pub attach_sessions: u64,
+    pub observed_log_entries: u64,
+    pub observed_log_bytes: u64,
+    pub observed_log_handle_discoveries: u64,
+    pub tracked_log_handles: u64,
+    pub observed_log_write_calls: u64,
+    pub observed_log_write_bytes: u64,
+    pub observed_log_flush_calls: u64,
+    pub observed_log_mapped_views: u64,
+    pub trigger_installs: u64,
+    pub checkpoint_writes: u64,
+    pub trigger_active: bool,
+    pub protected_database: Option<String>,
+    pub observer_ready: bool,
     pub last_error: Option<String>,
     pub updated_unix_ms: i64,
 }
@@ -195,4 +233,24 @@ pub struct TopProc {
     pub pid: u32,
     pub write_mb_s: f64,
     pub read_mb_s: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bounded_line_reader_accepts_normal_input() {
+        let mut input = Cursor::new(b"{\"cmd\":\"ping\"}\n".to_vec());
+        let line = read_ipc_line(&mut input).unwrap().unwrap();
+        assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_input() {
+        let mut input = Cursor::new(vec![b'x'; IPC_MAX_LINE + 1]);
+        let error = read_ipc_line(&mut input).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 }

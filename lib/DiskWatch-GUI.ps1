@@ -239,22 +239,13 @@ $ui.BtnStop.Add_Click({ Stop-Monitor })
 $ui.BtnShield.Add_Click({
     $preview = Invoke-CodexShield -DryRun
     if (-not $preview -or $preview.Count -eq 0) {
-        [System.Windows.MessageBox]::Show("没有需要屏蔽的新文件.","codex 屏蔽", 'OK', 'Information') | Out-Null
+        [System.Windows.MessageBox]::Show("没有检测到匹配的 codex 日志文件。","codex 日志检测", 'OK', 'Information') | Out-Null
         return
     }
     $names = ($preview | ForEach-Object { $_.Name }) -join ', '
-    $confirm = [System.Windows.MessageBox]::Show(
-        "将备份并占位以下 codex 文件 (会停止 codex 进程):`n$names`n是否继续?",
-        "确认 codex 屏蔽", 'YesNo', 'Warning')
-    if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
-    $new = Invoke-CodexShield -Force
-    if ($new) {
-        [System.Windows.MessageBox]::Show(
-        "已屏蔽: $(($new | ForEach-Object { $_.Name }) -join ', ')",
-        "codex 屏蔽", 'OK', 'Information') | Out-Null
-    } else {
-        [System.Windows.MessageBox]::Show("没有需要屏蔽的新文件.","codex 屏蔽", 'OK', 'Information') | Out-Null
-    }
+    [System.Windows.MessageBox]::Show(
+        "检测到: $names`n`n旧版硬屏蔽已移除；请使用 Rust GUI 的 Guardian 或 logs RAM 防护。",
+        "codex 日志检测", 'OK', 'Information') | Out-Null
 })
 $ui.BtnRestore.Add_Click({
     $confirm = [System.Windows.MessageBox]::Show(

@@ -1,9 +1,10 @@
 /**
  * ACDF exp: silent-drop writes to Codex logs_* (fake success).
  * Reports per-process counters to acdf-guardian.exe over Frida stdout.
- * Experimental: fake-success writes can temporarily invalidate SQLite WAL/SHM
- * state, especially when only some Codex processes are attached. Counters are
- * intercepted host write calls/bytes, not physical NAND writes or erases.
+ * Destructive direct experiment only. A 4/4 attachment test overwrote SQLite
+ * page 1 because fake WriteFile success did not preserve file-pointer semantics.
+ * This file is never loaded by the daemon/GUI Guardian. Counters are intercepted
+ * host write calls/bytes, not physical NAND writes or erases.
  */
 
 'use strict';

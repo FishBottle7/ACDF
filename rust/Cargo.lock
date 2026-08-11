@@ -935,6 +935,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "disk-watch-core",
+ "ferrisetw",
  "serde",
  "serde_json",
  "sysinfo",

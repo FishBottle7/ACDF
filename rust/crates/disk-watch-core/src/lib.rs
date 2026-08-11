@@ -20,8 +20,11 @@ pub use codex::{
     list_candidates as codex_list_candidates, process_running as codex_process_running, CodexError,
 };
 pub use config::{Config, ConfigError};
-pub use etw_disk::{EtwDiskDelta, EtwDiskProbe};
-pub use ipc::{GuardianStatus, Request, Response, StatusSnapshot, TopProc, IPC_ADDR};
+pub use etw_disk::{EtwDiskDelta, EtwDiskProbe, EtwProcessBytes};
+pub use ipc::{
+    read_ipc_line, GuardianStatus, Request, Response, StatusSnapshot, TopProc, IPC_ADDR,
+    IPC_MAX_LINE,
+};
 pub use rank::{RankEntry, RankSnapshot, RankStore};
 pub use sample::{DiskSnapshot, ProcessIo, Sampler, SamplerError};
 pub use whitelist::Whitelist;

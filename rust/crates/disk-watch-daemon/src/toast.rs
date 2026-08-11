@@ -1,5 +1,5 @@
 //! Native WinRT toast under AUMID "ACDF.App" so Action Center shows **ACDF**, not PowerShell.
-//! No AppLogo. Actions: 加白 (by name) + 杀进程 (pid + expected name).
+//! No AppLogo. The only action is 加白 (by process name).
 
 #![cfg(windows)]
 
@@ -26,7 +26,18 @@ fn ensure_aumid_registered() {
 
 fn register_display_name_hkcu() {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("reg")
+    // This process can be elevated for ETW.  Do not let CreateProcess search
+    // the current directory/PATH for a user-supplied `reg.exe`.
+    let reg = std::env::var_os("WINDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("reg.exe");
+    if !reg.is_file() {
+        warn!(path = %reg.display(), "system reg.exe not found; skipping AUMID registration");
+        return;
+    }
+    let _ = std::process::Command::new(reg)
         .args([
             "add",
             r"HKCU\Software\Classes\AppUserModelId\ACDF.App",
@@ -58,8 +69,7 @@ fn sanitize_proc_name(proc: &str) -> String {
 
 /// Show toast: left-aligned text (no logo).
 /// - whitelist: process names → 加白 buttons
-/// - kill: (name, pid) → 杀进程 buttons (PID only, never by name)
-pub fn show(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)]) {
+pub fn show(title: &str, body: &str, whitelist: &[String]) {
     ensure_aumid_registered();
 
     let title = xml_escape(title);
@@ -75,32 +85,13 @@ pub fn show(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)
     }
 
     let mut actions = String::new();
-    // Toast max ~5 actions; use 1 whitelist + 1 kill for top offender (clear UX)
+    // Keep one bounded, reversible action in the notification.
     if let Some(proc) = whitelist.first() {
         let safe = sanitize_proc_name(proc);
         if !safe.is_empty() {
             let arg = format!("diskwatch://whitelist?proc={safe}");
             actions.push_str(&format!(
-                r#"<action content="加白: {safe}" arguments="{arg}" activationType="protocol"/>"#
-            ));
-        }
-    }
-    if let Some((name, pid)) = kill.first() {
-        if *pid > 0 {
-            let safe = sanitize_proc_name(name);
-            let label = if safe.is_empty() {
-                format!("杀进程: {pid}")
-            } else {
-                format!("杀进程: {safe}")
-            };
-            // Include expected process name so handler can re-verify before kill
-            let arg = format!(
-                "diskwatch://kill?pid={pid}&name={}",
-                urlencoding_lite(&safe)
-            );
-            actions.push_str(&format!(
-                r#"<action content="{}" arguments="{arg}" activationType="protocol"/>"#,
-                xml_escape(&label)
+                r#"<action content="加白：{safe}" arguments="{arg}" activationType="protocol"/>"#
             ));
         }
     }
@@ -148,15 +139,6 @@ pub fn show(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)
             }
         }
     }
-}
-
-fn urlencoding_lite(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
-            _ => format!("%{:02X}", c as u8),
-        })
-        .collect()
 }
 
 fn show_xml(xml: &str) -> windows::core::Result<()> {

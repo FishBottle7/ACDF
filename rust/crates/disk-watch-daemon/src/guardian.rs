@@ -38,6 +38,15 @@ pub(super) fn initial_status(enabled: bool) -> GuardianStatus {
     status.dropped_write_calls = value_u64(&value, "dropped_write_calls");
     status.dropped_bytes = value_u64(&value, "dropped_bytes");
     status.suppressed_flush_calls = value_u64(&value, "suppressed_flush_calls");
+    status.observed_log_entries = value_u64(&value, "observed_log_entries");
+    status.observed_log_bytes = value_u64(&value, "observed_log_bytes");
+    status.observed_log_handle_discoveries = value_u64(&value, "observed_log_handle_discoveries");
+    status.observed_log_write_calls = value_u64(&value, "observed_log_write_calls");
+    status.observed_log_write_bytes = value_u64(&value, "observed_log_write_bytes");
+    status.observed_log_flush_calls = value_u64(&value, "observed_log_flush_calls");
+    status.observed_log_mapped_views = value_u64(&value, "observed_log_mapped_views");
+    status.trigger_installs = value_u64(&value, "trigger_installs");
+    status.checkpoint_writes = value_u64(&value, "checkpoint_writes");
     status.updated_unix_ms = value
         .get("updated")
         .and_then(|v| v.as_str())
@@ -181,6 +190,12 @@ fn start_worker() -> std::io::Result<ManagedWorker> {
     command
         .arg("--parent-pid")
         .arg(std::process::id().to_string())
+        .arg("--codex-home")
+        .arg(
+            disk_watch_core::Config::load()
+                .map(|cfg| cfg.codex_home)
+                .unwrap_or_else(|_| disk_watch_core::Config::default().codex_home),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -262,6 +277,9 @@ fn mark_stopped(shared: &Arc<Mutex<Shared>>, enabled: bool, error: Option<String
     status.attached_pids.clear();
     status.attaching_pids.clear();
     status.tracked_handles = 0;
+    status.trigger_active = false;
+    status.protected_database = None;
+    status.observer_ready = false;
     status.last_error = error;
 }
 

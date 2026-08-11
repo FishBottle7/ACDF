@@ -1,31 +1,42 @@
-//! Experimental kernel DiskIO ETW consumer (opt-in via `etw_disk`).
+//! Experimental physical-disk ETW consumer (opt-in via `etw_disk`).
 //!
-//! Byte counters from complete DiskIO events (opcode 10=Read, 11=Write).
+//! Byte counters from Microsoft-Windows-Kernel-Disk events (ID 10=Read, 11=Write).
 //! Needs elevated rights on many systems. Default off — PDH remains primary.
 
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const ETW_SESSION_NAME: &str = "ACDF-DiskIO";
+const KERNEL_DISK_PROVIDER: &str = "C7BDE69A-E1E0-4177-B6EF-283AD1525271";
+const KERNEL_DISK_ANALYTIC_KEYWORD: u64 = 0x8000_0000_0000_0000;
 
 #[derive(Debug, Clone, Default)]
 pub struct EtwDiskDelta {
     pub write_bytes: u64,
     pub read_bytes: u64,
     pub events: u64,
-    pub writers: Vec<(String, u64)>,
-    pub readers: Vec<(String, u64)>,
+    pub writers: Vec<EtwProcessBytes>,
+    pub readers: Vec<EtwProcessBytes>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EtwProcessBytes {
+    pub name: String,
+    pub pid: u32,
+    pub bytes: u64,
 }
 
 struct Acc {
     write_bytes: u64,
     read_bytes: u64,
     events: u64,
-    by_w: HashMap<String, u64>,
-    by_r: HashMap<String, u64>,
+    by_w: HashMap<(u32, String), u64>,
+    by_r: HashMap<(u32, String), u64>,
     names: HashMap<u32, String>,
     last_name_refresh: Instant,
 }
@@ -83,10 +94,18 @@ impl EtwDiskProbe {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        let mut writers: Vec<_> = g.by_w.drain().collect();
-        let mut readers: Vec<_> = g.by_r.drain().collect();
-        writers.sort_by(|a, b| b.1.cmp(&a.1));
-        readers.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut writers: Vec<_> = g
+            .by_w
+            .drain()
+            .map(|((pid, name), bytes)| EtwProcessBytes { name, pid, bytes })
+            .collect();
+        let mut readers: Vec<_> = g
+            .by_r
+            .drain()
+            .map(|((pid, name), bytes)| EtwProcessBytes { name, pid, bytes })
+            .collect();
+        writers.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        readers.sort_by(|a, b| b.bytes.cmp(&a.bytes));
         writers.truncate(20);
         readers.truncate(20);
         EtwDiskDelta {
@@ -111,10 +130,9 @@ impl Drop for EtwDiskProbe {
 #[cfg(windows)]
 fn start_windows() -> Result<EtwDiskProbe, String> {
     use ferrisetw::parser::Parser;
-    use ferrisetw::provider::kernel_providers;
     use ferrisetw::provider::Provider;
     use ferrisetw::schema_locator::SchemaLocator;
-    use ferrisetw::trace::KernelTrace;
+    use ferrisetw::trace::{TraceProperties, TraceTrait, UserTrace};
     use ferrisetw::EventRecord;
 
     let running = Arc::new(AtomicBool::new(true));
@@ -141,59 +159,156 @@ fn start_windows() -> Result<EtwDiskProbe, String> {
             for attempt in 0..2 {
                 let acc_cb = Arc::clone(&acc_t);
                 let events_cb = Arc::clone(&events_t);
+                let running_cb = Arc::clone(&running_t);
+                let err_cb = Arc::clone(&err_t);
                 let callback = move |record: &EventRecord, schema_locator: &SchemaLocator| {
-                    // Classic DiskIo complete: 10=Read, 11=Write
-                    let op = record.opcode();
-                    if op != 10 && op != 11 {
-                        return;
-                    }
-                    let Ok(schema) = schema_locator.event_schema(record) else {
-                        return;
-                    };
-                    let parser = Parser::create(record, &schema);
-                    let size = parse_transfer_size(&parser);
-                    if size == 0 {
-                        return;
-                    }
-                    let pid = record.process_id();
-                    let mut g = match acc_cb.lock() {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                    if g.last_name_refresh.elapsed() > Duration::from_secs(5) {
-                        refresh_pid_names(&mut g.names);
-                        g.last_name_refresh = Instant::now();
-                    }
-                    let name = g
-                        .names
-                        .get(&pid)
-                        .cloned()
-                        .unwrap_or_else(|| format!("pid:{pid}"));
-                    g.events = g.events.saturating_add(1);
-                    events_cb.fetch_add(1, Ordering::Relaxed);
-                    if op == 11 {
-                        g.write_bytes = g.write_bytes.saturating_add(size);
-                        *g.by_w.entry(name).or_insert(0) += size;
-                    } else {
-                        g.read_bytes = g.read_bytes.saturating_add(size);
-                        *g.by_r.entry(name).or_insert(0) += size;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let event_id = record.event_id();
+                        if event_id != 10 && event_id != 11 {
+                            return;
+                        }
+                        let Ok(schema) = schema_locator.event_schema(record) else {
+                            return;
+                        };
+                        let parser = Parser::create(record, &schema);
+                        let size = parse_transfer_size(&parser);
+                        if size == 0 {
+                            return;
+                        }
+                        let pid = record.process_id();
+
+                        let refresh_due = {
+                            let g = match acc_cb.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            g.last_name_refresh.elapsed() > Duration::from_secs(5)
+                        };
+                        if refresh_due {
+                            let mut names = HashMap::new();
+                            refresh_pid_names(&mut names);
+                            let mut g = match acc_cb.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            if g.last_name_refresh.elapsed() > Duration::from_secs(5) {
+                                g.names = names;
+                                g.last_name_refresh = Instant::now();
+                            }
+                        }
+
+                        let known_name = {
+                            let g = match acc_cb.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            g.names.get(&pid).cloned()
+                        };
+                        let name = match known_name {
+                            Some(name) => name,
+                            None => {
+                                let resolved = process_name_by_pid(pid)
+                                    .unwrap_or_else(|| format!("pid:{pid}"));
+                                if !resolved.starts_with("pid:") {
+                                    let mut g = match acc_cb.lock() {
+                                        Ok(g) => g,
+                                        Err(e) => e.into_inner(),
+                                    };
+                                    g.names.insert(pid, resolved.clone());
+                                }
+                                resolved
+                            }
+                        };
+
+                        let mut g = match acc_cb.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        g.events = g.events.saturating_add(1);
+                        events_cb.fetch_add(1, Ordering::Relaxed);
+                        let key = (pid, name);
+                        if event_id == 11 {
+                            g.write_bytes = g.write_bytes.saturating_add(size);
+                            let total = g.by_w.entry(key).or_insert(0);
+                            *total = total.saturating_add(size);
+                        } else {
+                            g.read_bytes = g.read_bytes.saturating_add(size);
+                            let total = g.by_r.entry(key).or_insert(0);
+                            *total = total.saturating_add(size);
+                        }
+                    }));
+                    if let Err(payload) = result {
+                        let message = if let Some(message) = payload.downcast_ref::<&str>() {
+                            (*message).to_string()
+                        } else if let Some(message) = payload.downcast_ref::<String>() {
+                            message.clone()
+                        } else {
+                            "unknown panic".to_string()
+                        };
+                        if let Ok(mut slot) = err_cb.lock() {
+                            *slot = Some(format!("ETW callback panic: {message}"));
+                        }
+                        running_cb.store(false, Ordering::SeqCst);
                     }
                 };
 
-                let provider = Provider::kernel(&kernel_providers::DISK_IO_PROVIDER)
+                let provider = Provider::by_guid(KERNEL_DISK_PROVIDER)
+                    .level(4)
+                    .any(KERNEL_DISK_ANALYTIC_KEYWORD)
                     .add_callback(callback)
                     .build();
-                match KernelTrace::new()
+                let trace_properties = TraceProperties {
+                    buffer_size: 16,
+                    min_buffer: 2,
+                    max_buffer: 16,
+                    ..TraceProperties::default()
+                };
+                match UserTrace::new()
                     .named(ETW_SESSION_NAME.to_string())
+                    .set_trace_properties(trace_properties)
                     .enable(provider)
-                    .start_and_process()
+                    .start()
                 {
-                    Ok(trace) => {
+                    Ok((trace, trace_handle)) => {
+                        let (process_tx, process_rx) = std::sync::mpsc::channel();
+                        let process_join = match thread::Builder::new()
+                            .name("acdf-etw-process".into())
+                            .spawn(move || {
+                                let result = UserTrace::process_from_handle(trace_handle)
+                                    .map_err(|e| format!("{e:?}"));
+                                let _ = process_tx.send(result);
+                            }) {
+                            Ok(join) => join,
+                            Err(e) => {
+                                let _ = trace.stop();
+                                last_error = Some(format!("spawn ProcessTrace: {e}"));
+                                continue;
+                            }
+                        };
                         let _ = tx.send(Ok(()));
-                        while running_t.load(Ordering::Relaxed) {
-                            thread::sleep(Duration::from_millis(200));
-                        }
+                        let process_error = loop {
+                            if !running_t.load(Ordering::Relaxed) {
+                                break None;
+                            }
+                            match process_rx.recv_timeout(Duration::from_millis(200)) {
+                                Ok(Ok(())) => {
+                                    break Some("ETW ProcessTrace stopped unexpectedly".to_string())
+                                }
+                                Ok(Err(e)) => break Some(format!("ETW ProcessTrace failed: {e}")),
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    break Some("ETW ProcessTrace worker disconnected".to_string())
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        };
                         let _ = trace.stop();
+                        let _ = process_join.join();
+                        if let Some(msg) = process_error {
+                            if let Ok(mut slot) = err_t.lock() {
+                                *slot = Some(msg);
+                            }
+                            running_t.store(false, Ordering::SeqCst);
+                        }
                         return;
                     }
                     Err(e) => {
@@ -207,7 +322,7 @@ fn start_windows() -> Result<EtwDiskProbe, String> {
             }
 
             let msg = format!(
-                "ETW KernelTrace failed after cleanup/retry: {} (requires elevated daemon)",
+                "ETW Kernel-Disk provider failed after cleanup/retry: {} (requires elevated daemon)",
                 last_error.unwrap_or_else(|| "unknown error".into())
             );
             if let Ok(mut slot) = err_t.lock() {
@@ -284,5 +399,55 @@ fn refresh_pid_names(map: &mut HashMap<u32, String>) {
             }
         }
         let _ = CloseHandle(snap);
+    }
+}
+
+/// Resolve a process name for ETW events that arrived after the periodic
+/// ToolHelp snapshot (or before the next refresh). The event can outlive the
+/// process, so callers still retain the `pid:<id>` fallback when this fails.
+#[cfg(windows)]
+fn process_name_by_pid(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buffer = vec![0u16; 32_768];
+    let mut length = buffer.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    result.ok()?;
+
+    let path = String::from_utf16_lossy(&buffer[..length as usize]);
+    Path::new(&path)
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::process_name_by_pid;
+
+    #[test]
+    fn resolves_current_process_name() {
+        let expected = std::env::current_exe()
+            .expect("current executable path should be available")
+            .file_stem()
+            .expect("test executable should have a file name")
+            .to_string_lossy()
+            .into_owned();
+
+        assert_eq!(process_name_by_pid(std::process::id()), Some(expected));
     }
 }

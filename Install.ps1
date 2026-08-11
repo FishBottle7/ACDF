@@ -23,6 +23,11 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $taskName = 'ACDF-Monitor'
 $trayTaskName = 'ACDF-Tray'
+$powerShellHost = (Get-Process -Id $PID -ErrorAction Stop).Path
+if (-not $powerShellHost -or -not [IO.Path]::IsPathFullyQualified($powerShellHost) -or
+    -not (Test-Path -LiteralPath $powerShellHost -PathType Leaf)) {
+    throw '无法确定当前 PowerShell 的可信绝对路径'
+}
 
 # ============ scene helpers ============
 function Write-Step([string]$msg) { Write-Host "  - $msg" -ForegroundColor Cyan }
@@ -32,7 +37,7 @@ function Write-Ok([string]$msg)  { Write-Host "  + $msg" -ForegroundColor Green 
 function Register-Protocol {
     $handlerPath = Join-Path $root 'lib\handler-whitelist.ps1'
     if (-not (Test-Path -LiteralPath $handlerPath)) { throw "handler 不存在: $handlerPath" }
-    $cmd = "pwsh -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$handlerPath`" -Uri `"%1`""
+    $cmd = "`"$powerShellHost`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$handlerPath`" -Uri `"%1`""
 
     $regBase = 'HKCU:\Software\Classes\diskwatch'
     New-Item -Path $regBase -Force | Out-Null
@@ -43,28 +48,11 @@ function Register-Protocol {
     Write-Ok "注册 diskwatch:// -> $handlerPath"
 }
 
-function Install-ToastModule {
-    # BurntToast 不存在则装 (用户级, 无需管理员)
+function Report-ToastModule {
     if (Get-Module -ListAvailable -Name BurntToast) {
-        Write-Step "BurntToast 已安装"
-        return
-    }
-    if (-not $Silent) {
-        Write-Host ""
-        Write-Host "Toast 加白名单按钮需要 BurntToast 模块 (PowerShellGallery, 用户级)" -ForegroundColor Yellow
-        $ans = Read-Host "  安装 BurntToast? [Y/N] (默认=Y)"
-        if ($ans -eq 'N' -or $ans -eq 'n') {
-            Write-Step "已跳过 BurntToast 安装, 通知将走 NotifyIcon 回退 (无按钮)"
-            return
-        }
-    }
-    try {
-        Write-Step "安装 BurntToast (CurrentUser)..."
-        Install-Module BurntToast -Scope CurrentUser -Force -AllowClobber -SkipPublisherCheck -ErrorAction Stop
-        Write-Ok "BurntToast 安装成功"
-    } catch {
-        Write-Warning "BurntToast 安装失败: $($_.Exception.Message)"
-        Write-Warning "通知将回退到 NotifyIcon (无按钮)"
+        Write-Step "检测到 BurntToast；handler 可显示加白完成反馈"
+    } else {
+        Write-Step "未安装 BurntToast；主通知与加白仍可用，仅无二次反馈"
     }
 }
 
@@ -80,13 +68,11 @@ function Ensure-DiskWatchShortcut {
     if (-not (Test-Path -LiteralPath $assets)) { New-Item -ItemType Directory -Path $assets -Force | Out-Null }
     $lnk = Join-Path $assets 'ACDF.lnk'
     $run = Join-Path $root 'ACDF-Run.ps1'
-    $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
-    if (-not $pwsh) { $pwsh = 'pwsh.exe' }
     $ico = Join-Path $assets 'icon.ico'
 
     $w = New-Object -ComObject WScript.Shell
     $s = $w.CreateShortcut($lnk)
-    $s.TargetPath = $pwsh
+    $s.TargetPath = $powerShellHost
     $s.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File `"$run`""
     $s.WorkingDirectory = $root
     $s.Description = 'ACDF'
@@ -148,6 +134,19 @@ function Test-IsAdmin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Test-AcdfDaemonRunning([string]$DaemonPath) {
+    if (-not $DaemonPath) { return $false }
+    try { $fullPath = [IO.Path]::GetFullPath($DaemonPath) } catch { return $false }
+    foreach ($process in @(Get-Process -Name 'acdf-daemon' -ErrorAction SilentlyContinue)) {
+        try {
+            if ($process.Path -and ([IO.Path]::GetFullPath($process.Path) -ieq $fullPath)) {
+                return $true
+            }
+        } catch {}
+    }
+    return $false
+}
+
 function Register-ScheduledTaskDiskWatch {
     param(
         [bool]$EnablePersist,
@@ -162,60 +161,63 @@ function Register-ScheduledTaskDiskWatch {
         Write-Warning "未找到 acdf-daemon.exe，请先: cd rust; cargo build -p disk-watch-daemon --release"
         Write-Warning "回退: 使用 ACDF-Run.ps1"
         $run = Join-Path $root 'ACDF-Run.ps1'
-        $action = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$run`""
+        $action = New-ScheduledTaskAction -Execute $powerShellHost -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$run`""
     } else {
         $action = New-ScheduledTaskAction -Execute $daemon -WorkingDirectory (Split-Path $daemon -Parent)
         Write-Ok "监控目标: $daemon"
     }
 
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $account = $identity.Name
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+    $trigger.Delay = 'PT5S'
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+        -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
     $rl = if ($RunLevel -eq 'Highest') {
         [Microsoft.PowerShell.Cmdletization.GeneratedTypes.ScheduledTask.RunLevelEnum]::Highest
     } else {
         [Microsoft.PowerShell.Cmdletization.GeneratedTypes.ScheduledTask.RunLevelEnum]::Limited
     }
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel $rl
+    $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel $rl
 
     if ($RunLevel -eq 'Highest' -and -not (Test-IsAdmin)) {
         Write-Warning "Highest 计划任务需要管理员注册一次。将弹出 UAC…"
-        $regScript = Join-Path $env:TEMP 'acdf-reg-highest-task.ps1'
         $daemonEsc = $daemon -replace "'", "''"
         $wd = if ($daemon) { Split-Path $daemon -Parent } else { $root }
         $wdEsc = $wd -replace "'", "''"
-        $user = $env:USERNAME
-        @"
+        $accountEsc = $account -replace "'", "''"
+        $rootEsc = $root -replace "'", "''"
+        $powerShellHostEsc = $powerShellHost -replace "'", "''"
+        $regBody = @"
 `$ErrorActionPreference = 'Stop'
 `$taskName = '$taskName'
 `$daemon = '$daemonEsc'
 `$wd = '$wdEsc'
-`$user = '$user'
-if (Get-ScheduledTask -TaskName `$taskName -EA SilentlyContinue) {
-  Unregister-ScheduledTask -TaskName `$taskName -Confirm:`$false
-}
+`$account = '$accountEsc'
+`$powerShellHost = '$powerShellHostEsc'
 if (`$daemon -and (Test-Path -LiteralPath `$daemon)) {
   `$action = New-ScheduledTaskAction -Execute `$daemon -WorkingDirectory `$wd
 } else {
-  `$run = Join-Path '$root' 'ACDF-Run.ps1'
-  `$action = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ``"`$run``""
+  `$run = Join-Path '$rootEsc' 'ACDF-Run.ps1'
+  `$action = New-ScheduledTaskAction -Execute `$powerShellHost -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ``"`$run``""
 }
-`$trigger = New-ScheduledTaskTrigger -AtLogOn -User "`$env:USERDOMAIN\`$user"
-`$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-`$principal = New-ScheduledTaskPrincipal -UserId `$user -LogonType Interactive -RunLevel Highest
-Register-ScheduledTask -TaskName `$taskName -Action `$action -Trigger `$trigger -Settings `$settings -Principal `$principal -Force | Out-Null
+`$trigger = New-ScheduledTaskTrigger -AtLogOn -User `$account
+`$trigger.Delay = 'PT5S'
+`$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+`$principal = New-ScheduledTaskPrincipal -UserId `$account -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskName `$taskName -Action `$action -Trigger `$trigger -Settings `$settings -Principal `$principal -Description 'ACDF monitoring daemon' -Force | Out-Null
 Start-ScheduledTask -TaskName `$taskName -EA SilentlyContinue
-"@ | Set-Content -LiteralPath $regScript -Encoding UTF8
+"@
+        $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($regBody))
         try {
-            Start-Process pwsh -Verb RunAs -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $regScript
-            ) -Wait
-            $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            if ($t -and $t.Principal.RunLevel -eq 'Highest') {
+            $elevated = Start-Process -FilePath $powerShellHost -Verb RunAs -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encodedCommand
+            ) -Wait -PassThru
+            if ($elevated.ExitCode -eq 0) {
                 Write-Ok "已注册计划任务: $taskName (登录自启 · 最高权限 · 此后无 UAC)"
             } else {
-                Write-Warning "Highest 任务可能未注册成功（UAC 取消？）。已回退尝试 Limited。"
-                Register-ScheduledTaskDiskWatch -EnablePersist $EnablePersist -RunLevel Limited
+                Write-Warning "Highest 任务注册失败 (exit $($elevated.ExitCode))；未回退普通权限，避免 ETW 配置与权限不一致。"
             }
         } catch {
             Write-Warning "提升注册失败: $($_.Exception.Message)"
@@ -226,15 +228,14 @@ Start-ScheduledTask -TaskName `$taskName -EA SilentlyContinue
     try {
         $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         if ($existing) {
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-            Write-Step "覆盖旧的 ACDF 监控任务"
+            Write-Step "更新现有 ACDF 监控任务"
         }
         Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
-            -Settings $settings -Principal $principal -Force | Out-Null
+            -Settings $settings -Principal $principal -Description 'ACDF monitoring daemon' -Force | Out-Null
         $lvl = if ($RunLevel -eq 'Highest') { '最高权限(ETW)' } else { '普通用户' }
         Write-Ok "已注册计划任务: $taskName (开机自启 · $lvl)"
         Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($daemon -and -not (Get-Process -Name acdf-daemon -ErrorAction SilentlyContinue)) {
+        if ($daemon -and -not (Test-AcdfDaemonRunning $daemon)) {
             if ($RunLevel -eq 'Highest') {
                 # Task already started elevated; avoid double limited instance
                 Write-Step "已通过计划任务启动 daemon (Highest)"
@@ -258,6 +259,37 @@ function Unregister-ScheduledTaskDiskWatch {
     }
 }
 
+function Register-ScheduledTaskTray {
+    param([bool]$Enable = $true)
+
+    $gui = Get-AcdfGuiPath
+    if (-not $Enable) {
+        $existing = Get-ScheduledTask -TaskName $trayTaskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            Unregister-ScheduledTask -TaskName $trayTaskName -Confirm:$false
+            Write-Step "已关闭托盘 GUI 登录自启"
+        }
+        return
+    }
+    if (-not $gui) {
+        Write-Warning "未找到 acdf-gui.exe，跳过托盘自启（先 cargo build --release）"
+        return
+    }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $account = $identity.Name
+    $action = New-ScheduledTaskAction -Execute $gui -Argument '--tray' `
+        -WorkingDirectory (Split-Path $gui -Parent)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+    $trigger.Delay = 'PT8S'
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 `
+        -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $trayTaskName -Action $action -Trigger $trigger `
+        -Settings $settings -Principal $principal -Description 'ACDF notification area GUI' -Force | Out-Null
+    Write-Ok "已注册计划任务: $trayTaskName (登录托盘自启)"
+}
+
 function Install-CodexLogsRam {
     $deploy = Join-Path $root 'tools\deploy-codex-protect.ps1'
     if (-not (Test-Path -LiteralPath $deploy)) {
@@ -266,7 +298,7 @@ function Install-CodexLogsRam {
     }
     Write-Step "一键 Codex 防护：logs 存储 + 登录 Ensure + PATH codex 包装 + 快捷方式"
     try {
-        & pwsh -NoProfile -ExecutionPolicy Bypass -File $deploy
+        & $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $deploy
         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
             Write-Warning "deploy-codex-protect 退出码 $LASTEXITCODE"
             return $false
@@ -302,22 +334,16 @@ function Install-Shortcuts {
     if (-not (Test-Path $cli)) { $cli = Join-Path $root 'rust\target\debug\acdf.exe' }
     $runScript = Join-Path $root 'ACDF-Run.ps1'
     $queryScript = Join-Path $root 'query.ps1'
-    $legacyGui = Join-Path $root 'lib\DiskWatch-GUI.ps1'
-
     if ($guiExe) {
         New-Shortcut -Path (Join-Path $menuDir 'ACDF.lnk') -Target $guiExe
         New-Shortcut -Path (Join-Path $menuDir 'ACDF 控制台.lnk') -Target $guiExe
-    } elseif (Test-Path -LiteralPath $legacyGui) {
-        New-Shortcut -Path (Join-Path $menuDir 'ACDF GUI (PS 旧版).lnk') `
-                    -Target 'pwsh.exe' `
-                    -Args "-NoProfile -ExecutionPolicy Bypass -File `"$legacyGui`""
     }
 
     if ($daemon) {
         New-Shortcut -Path (Join-Path $menuDir 'ACDF 监控服务.lnk') -Target $daemon
     } else {
         New-Shortcut -Path (Join-Path $menuDir 'ACDF 监控服务.lnk') `
-                    -Target 'pwsh.exe' `
+                    -Target $powerShellHost `
                     -Args "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$runScript`""
     }
 
@@ -326,7 +352,7 @@ function Install-Shortcuts {
     }
     if (Test-Path -LiteralPath $queryScript) {
         New-Shortcut -Path (Join-Path $menuDir '查询历史.lnk') `
-                    -Target 'pwsh.exe' `
+                    -Target $powerShellHost `
                     -Args "-NoProfile -ExecutionPolicy Bypass -File `"$queryScript`""
     }
     return $menuDir
@@ -346,7 +372,7 @@ if ($Uninstall) {
     $deploy = Join-Path $root 'tools\deploy-codex-protect.ps1'
     if (Test-Path -LiteralPath $deploy) {
         try {
-            & pwsh -NoProfile -ExecutionPolicy Bypass -File $deploy -Undo
+            & $powerShellHost -NoProfile -ExecutionPolicy Bypass -File $deploy -Undo
         } catch {
             Write-Warning "protect undo: $($_.Exception.Message)"
         }
@@ -367,7 +393,7 @@ if (-not $Silent -and -not $Persist) {
     Write-Host "是否开启历史统计持久化?" -ForegroundColor Yellow
     Write-Host "  开启: 每 30s 落地一条记录(~600 字节/分钟, 一年~200MB)"
     Write-Host "        GUI 与 query.ps1 才能查到历史"
-    Write-Host "  不开启: 监控自身零写盘, 但你查不到历史"
+    Write-Host "  不开启: 不写 stats.jsonl；运行日志与排行仍有少量落盘"
     $answer = Read-Host "  开启统计持久化? [Y/N] (默认=Y)"
     $Persist = ($answer -ne 'N' -and $answer -ne 'n')
 }
@@ -409,31 +435,15 @@ if (-not $Silent) {
 }
 
 Write-Host ""
-Write-Step "0. (可选) BurntToast — 仅 handler 反馈 toast 可能用到; daemon 用原生 WinRT"
-if (-not $Silent) { Install-ToastModule } else { Write-Step "静默安装跳过 BurntToast 提示" }
+Write-Step "0. 检查可选 BurntToast（不自动下载；daemon 使用原生 WinRT）"
+Report-ToastModule
 
-Write-Step "1. 注册 diskwatch:// 协议 (Toast 加白/杀进程按钮)"
+Write-Step "1. 注册 diskwatch:// 协议 (Toast 加白按钮)"
 Register-Protocol
 
-Write-Step "2. 计划任务 / 开机自启 (Rust daemon)"
-if (-not $NoScheduledTask) {
-    $rl = if ($etwOn) { 'Highest' } else { 'Limited' }
-    Register-ScheduledTaskDiskWatch -EnablePersist $Persist -RunLevel $rl
-} else {
-    Write-Step "已跳过 (-NoScheduledTask)"
-}
-
-Write-Step "3. 开始菜单快捷方式"
-$menuDir = Install-Shortcuts
-
-Write-Step "4. Codex logs RAM / 自动 Ensure"
-if ($logsRamOn) {
-    $null = Install-CodexLogsRam
-} else {
-    Write-Step "已跳过 logs RAM (可用 -CodexLogsRam 或 tools\codex-logs-ram.ps1 -Enable -InstallStartup)"
-}
-
-Write-Step "5. 写入配置 %LOCALAPPDATA%\ACDF\config.json"
+# Write the ETW/autostart configuration before starting either scheduled task.
+# Otherwise a fresh -EtwDisk install could briefly launch the daemon with the
+# default ETW-off config and claim Global\ACDF.Monitor first.
 $cfgDir = Join-Path $env:LOCALAPPDATA 'ACDF'
 if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
 $cfgPath = Join-Path $cfgDir 'config.json'
@@ -443,6 +453,7 @@ $cfgObj = [ordered]@{
     codex_notify       = [bool]$shieldOn
     codex_logs_ram     = [bool]$logsRamOn
     etw_disk           = [bool]$etwOn
+    start_gui_at_login = [bool](-not $NoTray)
     sample_interval_ms = 500
     InstalledAt        = (Get-Date).ToString('o')
     InstallDir         = $root
@@ -458,6 +469,31 @@ if (Test-Path -LiteralPath $cfgPath) {
     } catch {}
 }
 ($cfgObj | ConvertTo-Json) | Set-Content -LiteralPath $cfgPath -Encoding UTF8
+
+Write-Step "2. 计划任务 / 开机自启 (Rust daemon)"
+if (-not $NoScheduledTask) {
+    $rl = if ($etwOn) { 'Highest' } else { 'Limited' }
+    Register-ScheduledTaskDiskWatch -EnablePersist $Persist -RunLevel $rl
+} else {
+    Write-Step "已跳过 (-NoScheduledTask)"
+}
+if (-not $NoTray) {
+    Register-ScheduledTaskTray -Enable $true
+} else {
+    Register-ScheduledTaskTray -Enable $false
+}
+
+Write-Step "3. 开始菜单快捷方式"
+$menuDir = Install-Shortcuts
+
+Write-Step "4. Codex logs RAM / 自动 Ensure"
+if ($logsRamOn) {
+    $null = Install-CodexLogsRam
+} else {
+    Write-Step "已跳过 logs RAM (可用 -CodexLogsRam 或 tools\codex-logs-ram.ps1 -Enable -InstallStartup)"
+}
+
+Write-Step "5. 确认配置 %LOCALAPPDATA%\ACDF\config.json"
 Write-Ok "已写入: $cfgPath"
 
 $gui = Get-AcdfGuiPath

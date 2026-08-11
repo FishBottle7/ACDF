@@ -1,17 +1,18 @@
-# ACDF guardian launcher. The daemon-managed guardian is the default because it
-# covers every Codex process and owns Frida cleanup. Direct single-PID attach is
-# retained only for controlled experiments behind -UnsafeDirect.
+# ACDF unsafe historical silent-drop experiment. The normal Guardian uses a
+# SQLite trigger plus a read-only observer and never invokes this script.
+# Direct fake-write attach remains available only with both -UnsafeDirect and
+# an explicit -PidOverride after a real test overwrote SQLite page 1.
 #
 # Prereq (once):
 #   pip install frida-tools
 #   # or: py -m pip install frida-tools
 #
 # Usage:
-#   # Start the daemon first, then enable its guardian:
+#   # Show the safety lock and current historical status:
 #   pwsh -File tools\exp-write-hook\run-silent-drop.ps1
 #
-#   # Explicit legacy experiment (can make SQLite temporarily unreadable):
-#   pwsh -File tools\exp-write-hook\run-silent-drop.ps1 -UnsafeDirect
+#   # Explicit destructive experiment against one exact PID:
+#   pwsh -File tools\exp-write-hook\run-silent-drop.ps1 -UnsafeDirect -PidOverride 1234
 #
 # Measure SSD growth separately:
 #   pwsh -File tools\exp-write-hook\measure-logs.ps1 -Watch
@@ -57,16 +58,14 @@ if (-not $UnsafeDirect) {
         throw 'acdf.exe not found. Build the Rust release binaries or put acdf.exe on PATH.'
     }
     Write-Host "ACDF CLI: $acdf"
-    & $acdf guardian on
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Could not enable guardian. Make sure acdf-daemon.exe is running.'
-    }
-    Start-Sleep -Milliseconds 750
     & $acdf guardian status
-    exit $LASTEXITCODE
+    throw 'The ACDF Guardian uses a SQLite trigger and will not run this destructive hook. Use "acdf.exe guardian on", or explicitly pass -UnsafeDirect -PidOverride PID only for a disposable experiment.'
 }
 
-Write-Warning 'UNSAFE DIRECT MODE: only one PID is covered; fake-success SQLite writes can cause error 522 until the hooked writer exits.'
+if (-not $Spawn -and $PidOverride -le 0) {
+    throw '-UnsafeDirect requires an exact -PidOverride PID (unless -Spawn is used).'
+}
+Write-Warning 'DESTRUCTIVE MODE: fake-success writes can overwrite SQLite page 1. Expect to delete logs_2.sqlite after the target exits.'
 
 function Find-Frida {
     $c = Get-Command frida -ErrorAction SilentlyContinue

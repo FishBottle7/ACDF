@@ -2,19 +2,21 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use disk_watch_core::{
-    Config, RankSnapshot, Request, Response, StatusSnapshot, APP_FULL_NAME, APP_NAME, IPC_ADDR,
+    read_ipc_line, Config, RankSnapshot, Request, Response, StatusSnapshot, APP_FULL_NAME,
+    APP_NAME, IPC_ADDR,
 };
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use egui_plot::{Line, Plot, PlotBounds, PlotPoint, PlotPoints};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Background daemon restart / elevate finished.
@@ -23,11 +25,274 @@ struct DaemonJobDone {
     settings_note: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TrayCommand {
+    Show,
+    ToggleSilent,
+    Quit,
+}
+
+/// Wakes either the bootstrap message pump or eframe after a tray/external
+/// activation. The context is attached only after the native window exists.
+struct TrayWake {
+    thread_id: u32,
+    ctx: Mutex<Option<egui::Context>>,
+}
+
+impl TrayWake {
+    fn new() -> Arc<Self> {
+        #[cfg(windows)]
+        let thread_id = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE};
+            let thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
+            // PostThreadMessageW fails until the target thread owns a message
+            // queue. Create it before tray and singleton callbacks can race us.
+            let mut message = MSG::default();
+            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+            thread_id
+        };
+        #[cfg(not(windows))]
+        let thread_id = 0;
+        Arc::new(Self {
+            thread_id,
+            ctx: Mutex::new(None),
+        })
+    }
+
+    fn attach_context(&self, ctx: &egui::Context) {
+        if let Ok(mut slot) = self.ctx.lock() {
+            *slot = Some(ctx.clone());
+        }
+    }
+
+    fn wake(&self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+            // WM_APP is intentionally used so the wake-up cannot collide with
+            // ordinary keyboard/mouse messages consumed by winit.
+            let _ = PostThreadMessageW(self.thread_id, 0x8000 + 0x4ACD, WPARAM(0), LPARAM(0));
+        }
+        if let Ok(slot) = self.ctx.lock() {
+            if let Some(ctx) = slot.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+struct TrayController {
+    #[allow(dead_code)]
+    tray: Option<TrayIcon>,
+    #[allow(dead_code)]
+    tray_show: MenuItem,
+    tray_silent: CheckMenuItem,
+    #[allow(dead_code)]
+    tray_quit: MenuItem,
+    events: Receiver<TrayCommand>,
+    tx: Sender<TrayCommand>,
+    wake: Arc<TrayWake>,
+}
+
+impl TrayController {
+    fn new(ctx: Option<&egui::Context>, silent_mode: bool) -> Self {
+        let tray_show = MenuItem::new("显示 ACDF", true, None);
+        let tray_silent = CheckMenuItem::new("静默模式", true, silent_mode, None);
+        let tray_quit = MenuItem::new("退出", true, None);
+        let tray = build_tray(&tray_show, &tray_silent, &tray_quit, silent_mode);
+        let (tx, events) = mpsc::channel();
+        let wake = TrayWake::new();
+        if let Some(ctx) = ctx {
+            wake.attach_context(ctx);
+        }
+
+        let show_id = tray_show.id().clone();
+        let silent_id = tray_silent.id().clone();
+        let quit_id = tray_quit.id().clone();
+        let menu_tx = tx.clone();
+        let menu_wake = Arc::clone(&wake);
+        MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+            let command = if event.id == show_id {
+                Some(TrayCommand::Show)
+            } else if event.id == silent_id {
+                Some(TrayCommand::ToggleSilent)
+            } else if event.id == quit_id {
+                Some(TrayCommand::Quit)
+            } else {
+                None
+            };
+            if let Some(command) = command {
+                let _ = menu_tx.send(command);
+                menu_wake.wake();
+            }
+        }));
+
+        let icon_tx = tx.clone();
+        let icon_wake = Arc::clone(&wake);
+        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            let show = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                }
+            );
+            if show {
+                let _ = icon_tx.send(TrayCommand::Show);
+                icon_wake.wake();
+            }
+        }));
+
+        Self {
+            tray,
+            tray_show,
+            tray_silent,
+            tray_quit,
+            events,
+            tx,
+            wake,
+        }
+    }
+
+    fn start_external_show_listener(&self) {
+        start_external_show_listener(self.tx.clone(), Arc::clone(&self.wake));
+    }
+
+    fn available(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    fn set_silent(&self, silent: bool) {
+        self.tray_silent.set_checked(silent);
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_tooltip(Some(if silent {
+                "ACDF · 静默模式"
+            } else {
+                APP_NAME
+            }));
+        }
+    }
+}
+
+#[cfg(windows)]
+struct GuiInstanceGuard {
+    mutex: windows::Win32::Foundation::HANDLE,
+    show_event: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for GuiInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.show_event);
+            let _ = windows::Win32::Foundation::CloseHandle(self.mutex);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct GuiInstanceGuard;
+
+fn claim_gui_instance() -> Result<Option<GuiInstanceGuard>, String> {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
+        let mutex = unsafe { CreateMutexW(None, false, w!("Local\\ACDF.Gui")) }
+            .map_err(|e| format!("create GUI mutex: {e}"))?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = signal_external_show();
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            return Ok(None);
+        }
+        let show_event =
+            match unsafe { CreateEventW(None, false, false, w!("Local\\ACDF.Gui.Show")) } {
+                Ok(event) => event,
+                Err(error) => {
+                    unsafe {
+                        let _ = CloseHandle(mutex);
+                    }
+                    return Err(format!("create GUI show event: {error}"));
+                }
+            };
+        return Ok(Some(GuiInstanceGuard { mutex, show_event }));
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Some(GuiInstanceGuard))
+    }
+}
+
+#[cfg(windows)]
+fn signal_external_show() -> windows::core::Result<()> {
+    use windows::core::w;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    let mut last_error = None;
+    for _ in 0..40 {
+        match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\ACDF.Gui.Show")) } {
+            Ok(event) => {
+                let result = unsafe { SetEvent(event) };
+                unsafe {
+                    let _ = CloseHandle(event);
+                }
+                return result;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+    Err(last_error.expect("OpenEventW failed without reporting an error"))
+}
+
+fn start_external_show_listener(tx: Sender<TrayCommand>, wake: Arc<TrayWake>) {
+    #[cfg(windows)]
+    {
+        thread::spawn(move || {
+            use windows::core::w;
+            use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+            let Ok(event) =
+                (unsafe { CreateEventW(None, false, false, w!("Local\\ACDF.Gui.Show")) })
+            else {
+                return;
+            };
+            loop {
+                let result = unsafe { WaitForSingleObject(event, INFINITE) };
+                if result != WAIT_OBJECT_0 {
+                    break;
+                }
+                let _ = tx.send(TrayCommand::Show);
+                wake.wake();
+            }
+            unsafe {
+                let _ = CloseHandle(event);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (tx, wake);
+    }
+}
+
 /// Visible sliding window (seconds). Older samples are dropped — no axis squeeze.
 const WINDOW_SEC: f64 = 180.0;
 const HIST: usize = 200; // slightly > window for edge samples
 const TOP_N: usize = 5;
 const RANK_N: usize = 15;
+const MONITOR_TASK_NAME: &str = "ACDF-Monitor";
+const TRAY_TASK_NAME: &str = "ACDF-Tray";
 
 // Light palette — clean commercial tools (Linear / Vercel-ish)
 const BG: Color32 = Color32::from_rgb(250, 250, 251);
@@ -64,11 +329,31 @@ fn rpc_timeout(req: Request, connect: Duration, read: Duration) -> Result<Respon
         serde_json::to_string(&req).map_err(|e| e.to_string())?
     )
     .map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    BufReader::new(s)
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(s);
+    let line = read_ipc_line(&mut reader)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "daemon closed IPC connection".to_string())?;
     serde_json::from_str(line.trim()).map_err(|e| e.to_string())
+}
+
+fn persist_silent_mode(enabled: bool) -> Result<Config, String> {
+    let mut cfg = match rpc(Request::GetConfig) {
+        Ok(response) if response.ok => response
+            .config
+            .unwrap_or_else(|| Config::load().unwrap_or_default()),
+        _ => Config::load().unwrap_or_default(),
+    };
+    cfg.silent_mode = enabled;
+    match rpc(Request::SaveConfig {
+        config: cfg.clone(),
+    }) {
+        Ok(response) if response.ok => Ok(cfg),
+        Ok(response) => Err(response.error.unwrap_or_else(|| "保存静默模式失败".into())),
+        Err(_) => cfg
+            .save()
+            .map(|_| cfg)
+            .map_err(|e| format!("保存静默模式失败: {e}")),
+    }
 }
 
 fn detect_ram_tool_local() -> (String, bool) {
@@ -139,7 +424,7 @@ fn find_exp_hook_dir() -> Option<PathBuf> {
     cands.push(m.join("..").join("..").join("tools").join("exp-write-hook"));
     cands
         .into_iter()
-        .find(|p| p.join("run-silent-drop.ps1").is_file())
+        .find(|p| p.join("observe_log_inserts.js").is_file())
 }
 
 fn which_pwsh() -> String {
@@ -163,15 +448,16 @@ fn human_alert(raw: &str) -> (String, String) {
         "告警"
     };
     let dur = int_after(raw, "dur=");
-    // New per-app format: "WRITE procname(pid)=X.X MB/s（持续期均值） 全盘w=... r=... ..."
-    //   → culprit string is between {kind} and " 全盘".
-    let culprit = raw.find(" 全盘").and_then(|end| {
-        let after_kind = raw.find(' ').map(|s| s + 1).unwrap_or(0);
-        if after_kind < end {
-            Some(raw[after_kind..end].to_string())
-        } else {
-            None
+    let (culprit_name, culprit_pid, culprit_rate) = parse_culprit(raw);
+    let culprit = culprit_name.map(|name| {
+        let mut label = match culprit_pid {
+            Some(pid) => format!("{name}({pid})"),
+            None => name,
+        };
+        if let Some(rate) = culprit_rate {
+            label.push_str(&format!("={rate:.1} MB/s"));
         }
+        label
     });
     let w = num_after(raw, "w=");
     let r = num_after(raw, "r=");
@@ -198,14 +484,10 @@ fn human_alert(raw: &str) -> (String, String) {
         head = format!("{head} · 持续 {d}s");
     }
     let detail = if let Some(c) = &culprit {
-        let mut d = c.clone();
-        if let Some(x) = w {
-            d.push_str(&format!("\n全盘写 {x:.1} MB/s"));
-        }
-        if let Some(x) = r {
-            d.push_str(&format!("\n全盘读 {x:.1} MB/s"));
-        }
-        d
+        // An ETW app alert is intentionally app-scoped. Physical totals remain
+        // in the diagnostic log, but mixing them into the UI makes the alert
+        // look like an aggregate-disk threshold fired.
+        c.clone()
     } else {
         raw.split("top=")
             .nth(1)
@@ -241,24 +523,76 @@ fn int_after(s: &str, k: &str) -> Option<u32> {
         .ok()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertScope {
+    App,
+    Disk,
+    Unknown,
+}
+
+fn alert_scope(raw: &str) -> AlertScope {
+    for token in raw.split_ascii_whitespace() {
+        match token {
+            "scope=app" => return AlertScope::App,
+            "scope=disk" => return AlertScope::Disk,
+            _ => {}
+        }
+    }
+
+    // Compatibility with alerts emitted before scope was added.
+    if raw.contains("ETW确认 ")
+        || raw
+            .split_ascii_whitespace()
+            .any(|token| token == "source=etw")
+    {
+        AlertScope::App
+    } else if raw.contains("WRITE") || raw.contains("READ") {
+        AlertScope::Disk
+    } else {
+        AlertScope::Unknown
+    }
+}
+
+#[cfg(test)]
+fn alert_title(raw: &str) -> &'static str {
+    match (
+        alert_scope(raw),
+        raw.contains("WRITE"),
+        raw.contains("READ"),
+    ) {
+        (AlertScope::App, true, _) => "单应用高频写盘",
+        (AlertScope::App, _, true) => "单应用扫盘",
+        (AlertScope::Disk, true, _) => "物理盘高频写入",
+        (AlertScope::Disk, _, true) => "物理盘高频读取",
+        _ => "ACDF 告警",
+    }
+}
+
 /// Extract (name, pid, rate MB/s) from the per-app alert raw string:
-///   "WRITE procName(pid)=X.X MB/s（持续期均值） 全盘w=..."
+///   "WRITE scope=app source=etw ETW确认 procName(pid)=X.XMB/s ..."
 /// Returns None fields when not a per-app alert.
 fn parse_culprit(raw: &str) -> (Option<String>, Option<u32>, Option<f64>) {
-    let after_kind = raw.find(' ').map(|s| s + 1).unwrap_or(0);
-    let end = raw
-        .find(" 全盘")
-        .or_else(|| raw.find(" dur="))
-        .unwrap_or(raw.len());
-    if after_kind >= end {
+    if alert_scope(raw) != AlertScope::App {
         return (None, None, None);
     }
-    let seg = &raw[after_kind..end];
+    let start = raw
+        .find("ETW确认 ")
+        .map(|i| i + "ETW确认 ".len())
+        .unwrap_or_else(|| raw.find(' ').map(|i| i + 1).unwrap_or(0));
+    let tail = &raw[start..];
+    let end = tail
+        .find(" physical_w=")
+        .or_else(|| tail.find(" 全盘"))
+        .or_else(|| tail.find(" dur="))
+        .unwrap_or(tail.len());
+    let seg = tail[..end].trim();
+    if seg.is_empty() {
+        return (None, None, None);
+    }
     // seg = "procName(pid)=X.X MB/s（持续期均值）" or "procName=X.X MB/s（...）" (legacy)
     let rate = seg.find('=').and_then(|eq| {
         let tail = &seg[eq + 1..];
         tail.chars()
-            .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
             .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
             .collect::<String>()
             .parse::<f64>()
@@ -283,19 +617,97 @@ fn parse_culprit(raw: &str) -> (Option<String>, Option<u32>, Option<f64>) {
     (name, pid, rate)
 }
 
-fn sanitize_proc_name(proc: &str) -> String {
-    proc.chars()
-        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect()
+#[cfg(test)]
+mod alert_format_tests {
+    use super::{alert_title, human_alert, parse_culprit};
+
+    #[test]
+    fn app_write_alert_uses_app_title_and_clean_process_name() {
+        let raw = "WRITE scope=app source=etw ETW确认 msedge.exe(4321)=12.3MB/s（持续期均值） physical_w=14.0MB/s physical_r=0.1MB/s iops=250 dur=3s";
+
+        assert_eq!(alert_title(raw), "单应用高频写盘");
+        assert_eq!(
+            parse_culprit(raw),
+            (Some("msedge.exe".into()), Some(4321), Some(12.3))
+        );
+        let (head, detail) = human_alert(raw);
+        assert!(head.contains("msedge.exe(4321)"));
+        assert!(detail.contains("msedge.exe(4321)"));
+        assert!(!detail.contains("全盘"));
+        assert!(!head.contains("source="));
+        assert!(!detail.contains("source="));
+    }
+
+    #[test]
+    fn aggregate_write_alert_uses_disk_title_and_has_no_culprit() {
+        let raw = "WRITE scope=disk source=etw-observed ETW观察来源: msedge.exe(4321)=12.3MB/s physical_w=14.0MB/s physical_r=0.1MB/s iops=250 dur=3s";
+
+        assert_eq!(alert_title(raw), "物理盘高频写入");
+        assert_eq!(parse_culprit(raw), (None, None, None));
+    }
+
+    #[test]
+    fn old_etw_observed_write_alert_is_still_disk_scoped() {
+        let raw = "WRITE source=etw-observed ETW观察来源: msedge.exe(4321)=12.3MB/s physical_w=14.0MB/s physical_r=0.1MB/s iops=250 dur=3s";
+
+        assert_eq!(alert_title(raw), "物理盘高频写入");
+        assert_eq!(parse_culprit(raw), (None, None, None));
+    }
 }
 
-fn urlenc_lite(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' => c.to_string(),
-            _ => format!("%{:02X}", c as u8),
-        })
-        .collect()
+#[cfg(test)]
+mod startup_script_tests {
+    use super::{powershell_encoded_command, startup_setup_script};
+    use std::path::Path;
+
+    #[test]
+    fn generated_script_registers_daemon_and_hidden_tray_tasks() {
+        let raw = startup_setup_script(
+            true,
+            true,
+            true,
+            Path::new(r"C:\ACDF\acdf-daemon.exe"),
+            Path::new(r"C:\ACDF\acdf-gui.exe"),
+        );
+
+        assert!(raw.contains("$taskName = 'ACDF-Monitor'"));
+        assert!(raw.contains("$trayTaskName = 'ACDF-Tray'"));
+        assert!(raw.contains("-Argument '--tray'"));
+        assert!(raw.contains("-RunLevel Highest"));
+        assert!(raw.contains("-ExecutionTimeLimit ([TimeSpan]::Zero)"));
+        assert!(raw.contains("$trigger.Delay = 'PT5S'"));
+        assert!(raw.contains("$trayTrigger.Delay = 'PT8S'"));
+        assert!(!raw.contains("Set-Content"));
+
+        let encoded = powershell_encoded_command(&raw);
+        assert!(!encoded.is_empty());
+        assert!(encoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')));
+
+        #[cfg(windows)]
+        {
+            let parsed = std::process::Command::new("powershell.exe")
+                .env("ACDF_STARTUP_SCRIPT_UNDER_TEST", &encoded)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "$raw = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($env:ACDF_STARTUP_SCRIPT_UNDER_TEST)); $null = [scriptblock]::Create($raw)",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                parsed.status.success(),
+                "generated startup script is invalid: {}",
+                String::from_utf8_lossy(&parsed.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_command_uses_utf16le() {
+        assert_eq!(powershell_encoded_command("A"), "QQA=");
+    }
 }
 
 #[derive(Clone)]
@@ -329,6 +741,7 @@ struct App {
     status: Option<StatusSnapshot>,
     err: Option<String>,
     last_poll: Instant,
+    last_daemon_start_attempt: Instant,
     tab: Tab,
     wl_input: String,
     note: String,
@@ -365,28 +778,30 @@ struct App {
     /// Persistent rank from daemon (`%LOCALAPPDATA%\ACDF\rank.json`)
     rank: RankSnapshot,
     last_rank_poll: Instant,
-    /// System tray (close window → hide; tray → show / quit). Kept for Drop.
-    #[allow(dead_code)]
-    tray: Option<TrayIcon>,
-    tray_show: MenuItem,
-    tray_quit: MenuItem,
+    /// System tray (close window → hide; tray → show / quit).
+    tray: TrayController,
     /// True only when user chose 退出 from tray (or OS forced quit)
     exit_requested: bool,
     /// Window currently hidden to tray
     hidden_to_tray: bool,
 }
 
-impl Default for App {
-    fn default() -> Self {
+impl App {
+    fn new(ctx: &egui::Context, tray: Option<TrayController>) -> Self {
         let cfg = Config::load().unwrap_or_default();
         let _ = cfg.ensure_dirs();
-        let tray_show = MenuItem::new("显示 ACDF", true, None);
-        let tray_quit = MenuItem::new("退出", true, None);
-        let tray = build_tray(&tray_show, &tray_quit);
+        let tray = tray.unwrap_or_else(|| {
+            let tray = TrayController::new(Some(ctx), cfg.silent_mode);
+            tray.start_external_show_listener();
+            tray
+        });
+        tray.wake.attach_context(ctx);
+
         Self {
             status: None,
             err: None,
             last_poll: Instant::now() - Duration::from_secs(5),
+            last_daemon_start_attempt: Instant::now() - Duration::from_secs(10),
             tab: Tab::Monitor,
             wl_input: String::new(),
             note: String::new(),
@@ -417,8 +832,6 @@ impl Default for App {
             rank: RankSnapshot::default(),
             last_rank_poll: Instant::now() - Duration::from_secs(30),
             tray,
-            tray_show,
-            tray_quit,
             exit_requested: false,
             hidden_to_tray: false,
         }
@@ -462,141 +875,31 @@ fn make_tray_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, S, S).ok()
 }
 
-fn build_tray(show: &MenuItem, quit: &MenuItem) -> Option<TrayIcon> {
+fn build_tray(
+    show: &MenuItem,
+    silent: &CheckMenuItem,
+    quit: &MenuItem,
+    silent_mode: bool,
+) -> Option<TrayIcon> {
     let menu = Menu::new();
     let _ = menu.append(show);
+    let _ = menu.append(silent);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(quit);
     let mut b = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip(APP_NAME)
+        .with_menu_on_left_click(false)
+        .with_tooltip(if silent_mode {
+            "ACDF · 静默模式"
+        } else {
+            APP_NAME
+        })
         .with_title(APP_NAME);
     if let Some(icon) = make_tray_icon() {
         b = b.with_icon(icon);
     }
     b.build().ok()
 }
-
-#[cfg(windows)]
-fn show_user_toast(title: &str, body_lines: &[String], buttons: &[(String, String)]) {
-    use std::sync::Once;
-    use windows::core::HSTRING;
-    use windows::Data::Xml::Dom::XmlDocument;
-    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-
-    const AUMID: &str = "ACDF.App";
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let id = HSTRING::from(AUMID);
-        unsafe {
-            let _ = SetCurrentProcessExplicitAppUserModelID(&id);
-        }
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("reg")
-            .args([
-                "add",
-                r"HKCU\Software\Classes\AppUserModelId\ACDF.App",
-                "/v",
-                "DisplayName",
-                "/t",
-                "REG_SZ",
-                "/d",
-                "ACDF",
-                "/f",
-            ])
-            .creation_flags(0x0800_0000)
-            .output();
-    });
-
-    fn esc(s: &str) -> String {
-        // Build XML-escaped string using char codes to avoid touching raw entities.
-        let amp = char::from_u32(0x26).unwrap(); // &
-        let semi = ';';
-        let mut o = String::with_capacity(s.len() + 8);
-        for c in s.chars() {
-            match c {
-                '&' => {
-                    o.push(amp);
-                    o.push_str("amp");
-                    o.push(semi);
-                }
-                '<' => {
-                    o.push(amp);
-                    o.push_str("lt");
-                    o.push(semi);
-                }
-                '>' => {
-                    o.push(amp);
-                    o.push_str("gt");
-                    o.push(semi);
-                }
-                '"' => {
-                    o.push(amp);
-                    o.push_str("quot");
-                    o.push(semi);
-                }
-                '\'' => {
-                    o.push(amp);
-                    o.push_str("apos");
-                    o.push(semi);
-                }
-                _ => o.push(c),
-            }
-        }
-        o
-    }
-    let title = esc(title);
-    let lines: Vec<String> = body_lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .take(3)
-        .map(|l| esc(l))
-        .collect();
-    let mut text_xml = String::new();
-    text_xml.push_str(&format!("<text>{title}</text>"));
-    for l in &lines {
-        text_xml.push_str(&format!("<text>{l}</text>"));
-    }
-    let actions_xml = if buttons.is_empty() {
-        String::new()
-    } else {
-        let mut a = String::from("<actions>");
-        for (label, arg) in buttons.iter().take(5) {
-            // activationType="protocol" so the registered diskwatch:// handler fires.
-            a.push_str(&format!(
-                r#"<action content="{}" arguments="{}" activationType="protocol"/>"#,
-                esc(label),
-                esc(arg)
-            ));
-        }
-        a.push_str("</actions>");
-        a
-    };
-    let xml = format!(
-        r#"<?xml version="1.0"?>
-<toast activationType="protocol">
-  <visual>
-    <binding template="ToastGeneric">
-      {text_xml}
-    </binding>
-  </visual>
-  {actions_xml}
-</toast>"#
-    );
-    let _ = (|| -> windows::core::Result<()> {
-        let doc = XmlDocument::new()?;
-        doc.LoadXml(&HSTRING::from(xml))?;
-        let toast = ToastNotification::CreateToastNotification(&doc)?;
-        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?;
-        notifier.Show(&toast)?;
-        Ok(())
-    })();
-}
-
-#[cfg(not(windows))]
-fn show_user_toast(_title: &str, _body_lines: &[String], _buttons: &[(String, String)]) {}
 
 fn fmt_clock(unix: f64) -> String {
     let secs = unix.floor() as i64;
@@ -634,7 +937,7 @@ impl App {
         let mut tops_w = HashMap::new();
         let mut tops_r = HashMap::new();
         for p in s.top_writers.iter().take(TOP_N) {
-            tops_w.insert(p.name.clone(), p.write_mb_s);
+            *tops_w.entry(p.name.clone()).or_insert(0.0) += p.write_mb_s;
         }
         let readers = if s.top_readers.is_empty() {
             s.top_writers.clone()
@@ -642,7 +945,7 @@ impl App {
             s.top_readers.clone()
         };
         for p in readers.iter().take(TOP_N) {
-            tops_r.insert(p.name.clone(), p.read_mb_s);
+            *tops_r.entry(p.name.clone()).or_insert(0.0) += p.read_mb_s;
         }
         self.hist.push_back(Sample {
             t_unix,
@@ -664,78 +967,6 @@ impl App {
         if let Some(raw) = &s.last_alert {
             if self.last_raw.as_ref() != Some(raw) {
                 let (head, detail) = human_alert(raw);
-                let is_write = raw.contains("WRITE");
-                let title = if is_write {
-                    "单应用高频写盘"
-                } else if raw.contains("READ") {
-                    "单应用扫盘"
-                } else {
-                    "ACDF 告警"
-                };
-                // Body: one concise summary line + culprit detail line, no duplicate.
-                // Split culprit from full-disk aggregate in the new format:
-                //   "WRITE procName(pid)=X.X MB/s（持续期均值） 全盘w=... r=... iops=... dur=Ns"
-                let (culprit_name, culprit_pid, culprit_rate) = parse_culprit(raw);
-                let dur = int_after(raw, "dur=").unwrap_or(0);
-                let mut body_lines: Vec<String> = Vec::new();
-                if let (Some(n), Some(r)) = (culprit_name.as_ref(), culprit_rate) {
-                    let head_line = if is_write {
-                        format!("{n} 写 {r:.1} MB/s · 持续 {dur}s")
-                    } else {
-                        format!("{n} 读 {r:.1} MB/s · 持续 {dur}s")
-                    };
-                    body_lines.push(head_line);
-                    if let Some(w) = num_after(raw, "w=") {
-                        if w > 0.0 {
-                            body_lines.push(format!("全盘写 {w:.1} MB/s"));
-                        }
-                    }
-                    if let Some(r2) = num_after(raw, "r=") {
-                        if r2 > 0.0 {
-                            body_lines.push(format!("全盘读 {r2:.1} MB/s"));
-                        }
-                    }
-                } else {
-                    body_lines.push(head.clone());
-                    body_lines.push(detail.replace('\n', " · "));
-                }
-
-                // Buttons: 加白 (if culprit not already in whitelist) + 杀进程 (if pid>0)
-                let wl: Vec<String> = self
-                    .status
-                    .as_ref()
-                    .map(|s| s.whitelist.clone())
-                    .unwrap_or_default();
-                let mut buttons: Vec<(String, String)> = Vec::new();
-                if let Some(n) = culprit_name.as_ref() {
-                    if !wl.iter().any(|w| w.eq_ignore_ascii_case(n)) {
-                        // diskwatch://whitelist?proc=<name>
-                        let safe = sanitize_proc_name(n);
-                        if !safe.is_empty() {
-                            buttons.push((
-                                format!("加白: {safe}"),
-                                format!("diskwatch://whitelist?proc={safe}"),
-                            ));
-                        }
-                    }
-                }
-                if let Some(pid) = culprit_pid {
-                    if pid > 0 {
-                        let n = culprit_name.clone().unwrap_or_default();
-                        let safe = sanitize_proc_name(&n);
-                        let arg = format!("diskwatch://kill?pid={pid}&name={}", urlenc_lite(&safe));
-                        buttons.push((
-                            if safe.is_empty() {
-                                format!("杀进程: {pid}")
-                            } else {
-                                format!("杀进程: {safe}")
-                            },
-                            arg,
-                        ));
-                    }
-                }
-
-                show_user_toast(title, &body_lines, &buttons);
                 self.alerts.push_front(AlertRow {
                     head,
                     detail,
@@ -751,37 +982,42 @@ impl App {
     }
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
-        // Menu clicks
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.tray_show.id() {
-                self.hidden_to_tray = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                ctx.request_repaint();
-            } else if ev.id == self.tray_quit.id() {
-                self.exit_requested = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-        // Tray icon click → show
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            match ev {
-                TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: tray_icon::MouseButton::Left,
-                    ..
-                } => {
+        while let Ok(command) = self.tray.events.try_recv() {
+            match command {
+                TrayCommand::Show => {
                     self.hidden_to_tray = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     ctx.request_repaint();
                 }
-                _ => {}
+                TrayCommand::Quit => {
+                    self.exit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                TrayCommand::ToggleSilent => {
+                    let desired = self.tray.tray_silent.is_checked();
+                    match persist_silent_mode(desired) {
+                        Ok(_) => {
+                            self.cfg.silent_mode = desired;
+                            self.settings.silent_mode = desired;
+                            if let Some(status) = self.status.as_mut() {
+                                status.silent_mode = desired;
+                            }
+                            self.tray.set_silent(desired);
+                            self.note = if desired {
+                                "已开启静默模式 · 继续采集但不弹通知".into()
+                            } else {
+                                "已关闭静默模式".into()
+                            };
+                        }
+                        Err(error) => {
+                            self.note = error;
+                            self.tray.set_silent(self.cfg.silent_mode);
+                        }
+                    }
+                }
             }
         }
     }
@@ -818,6 +1054,11 @@ impl App {
             Ok(r) if r.ok => {
                 if let Some(s) = r.status {
                     self.push(&s);
+                    self.cfg.silent_mode = s.silent_mode;
+                    if !self.settings_dirty {
+                        self.settings.silent_mode = s.silent_mode;
+                    }
+                    self.tray.set_silent(s.silent_mode);
                     self.status = Some(s);
                 }
                 self.err = None;
@@ -849,10 +1090,15 @@ impl App {
             self.note = "监控已在运行".into();
             return;
         }
-        match spawn_daemon_process() {
-            Ok(c) => {
-                self.child = Some(c);
-                self.note = "已启动".into();
+        self.last_daemon_start_attempt = Instant::now();
+        match start_daemon_for_mode(self.cfg.etw_disk) {
+            Ok(child) => {
+                self.child = child;
+                self.note = if self.cfg.etw_disk {
+                    "已请求最高权限监控任务启动".into()
+                } else {
+                    "已启动".into()
+                };
                 self.last_poll = Instant::now() - Duration::from_secs(5);
             }
             Err(e) => self.note = e,
@@ -867,15 +1113,27 @@ impl App {
         if rpc(Request::Ping).is_ok() {
             return;
         }
-        match spawn_daemon_process() {
-            Ok(c) => {
-                self.child = Some(c);
+        if self.last_daemon_start_attempt.elapsed() < Duration::from_secs(3) {
+            return;
+        }
+        self.last_daemon_start_attempt = Instant::now();
+        match start_daemon_for_mode(self.cfg.etw_disk) {
+            Ok(child) => {
+                self.child = child;
                 self.last_poll = Instant::now() - Duration::from_secs(5);
                 if self.note.is_empty() || self.note.contains("离线") {
-                    self.note = "已自动启动 daemon".into();
+                    self.note = if self.cfg.etw_disk {
+                        "正在通过最高权限任务启动 daemon".into()
+                    } else {
+                        "已自动启动 daemon".into()
+                    };
                 }
             }
-            Err(_) => {}
+            Err(error) => {
+                if self.cfg.etw_disk {
+                    self.note = format!("ETW 需要已授权的 {MONITOR_TASK_NAME}：{error}");
+                }
+            }
         }
     }
 
@@ -886,11 +1144,13 @@ impl App {
         self.child = None;
         self.note = done.note;
         self.settings_note = done.settings_note;
-        // Always bring daemon back if still offline (UAC cancel / timeout / script error)
+        // ETW-enabled configurations must not race the Highest task with a
+        // normal-user daemon: the latter would win the global mutex and make
+        // every later task start fail with ETW access denied.
         if rpc(Request::Ping).is_err() {
-            let _ = spawn_daemon_process().map(|c| {
-                self.child = Some(c);
-            });
+            if let Ok(child) = start_daemon_for_mode(self.cfg.etw_disk) {
+                self.child = child;
+            }
         }
         self.last_poll = Instant::now() - Duration::from_secs(5);
         // one deferred poll next frame — avoid blocking UI thread
@@ -922,8 +1182,9 @@ impl App {
                 if t0.elapsed() > Duration::from_secs(70) {
                     self.finish_daemon_job(DaemonJobDone {
                         note: "操作超时 · 已尝试恢复 daemon".into(),
-                        settings_note: "UAC 可能被取消。daemon 已用普通权限拉起（ETW 可能仍关）"
-                            .into(),
+                        settings_note:
+                            "UAC 可能被取消；ETW 开启时只会重试最高权限任务，不会抢跑普通实例。"
+                                .into(),
                     });
                     return;
                 }
@@ -944,29 +1205,32 @@ impl App {
         }
     }
 
-    /// One-click: UAC once → write Highest/Limited logon task → start daemon. No manual steps.
-    fn begin_etw_permanent_autostart(&mut self, enable: bool) {
+    /// Reconcile the daemon and tray logon tasks with the saved settings.
+    fn begin_startup_configuration(
+        &mut self,
+        etw_enabled: bool,
+        tray_enabled: bool,
+        require_elevation: bool,
+    ) {
         if self.daemon_job_busy {
             return;
         }
         self.daemon_job_busy = true;
         self.daemon_job_started = Some(Instant::now());
-        self.note = if enable {
-            "正在自动配置 ETW（请允许 UAC）…".into()
+        self.note = if require_elevation {
+            "正在配置启动项（请允许 UAC）…".into()
         } else {
-            "正在关闭 ETW 自启…".into()
+            "正在配置开机启动…".into()
         };
         self.settings_note = "后台处理中，界面可继续用。".into();
         let (tx, rx) = mpsc::channel();
         self.daemon_job_rx = Some(rx);
         let daemon = find_daemon();
+        let gui = std::env::current_exe().ok().filter(|path| path.is_file());
         thread::spawn(move || {
-            let result_path = std::env::temp_dir().join("acdf-etw-autostart-result.txt");
-            let _ = std::fs::remove_file(&result_path);
-
             let ensure_online = || {
                 if rpc(Request::Ping).is_err() {
-                    let _ = spawn_daemon_process();
+                    let _ = start_daemon_for_mode(etw_enabled);
                     thread::sleep(Duration::from_millis(600));
                 }
             };
@@ -979,92 +1243,76 @@ impl App {
                 });
                 return;
             };
-
-            // Self-contained temp script (no fragile multi-arg ShellExecute)
-            let setup_ps1 = match write_etw_setup_temp_script(enable, &daemon, &result_path) {
-                Ok(p) => p,
-                Err(e) => {
-                    ensure_online();
-                    let _ = tx.send(DaemonJobDone {
-                        note: "无法生成配置脚本".into(),
-                        settings_note: e,
-                    });
-                    return;
-                }
-            };
-
-            let launched = run_powershell_script_elevated(&setup_ps1);
-            if !launched {
+            let Some(gui) = gui else {
                 ensure_online();
                 let _ = tx.send(DaemonJobDone {
-                    note: "需要管理员权限".into(),
-                    settings_note: "UAC 未允许。请再点保存并在弹窗点「是」。".into(),
+                    note: "未找到 acdf-gui.exe".into(),
+                    settings_note: "无法配置托盘自启".into(),
+                });
+                return;
+            };
+
+            let setup_script =
+                startup_setup_script(etw_enabled, tray_enabled, require_elevation, &daemon, &gui);
+            let encoded_command = powershell_encoded_command(&setup_script);
+            let work_dir = daemon.parent().unwrap_or_else(|| Path::new("."));
+
+            let setup_result = if require_elevation {
+                run_powershell_encoded_elevated(&encoded_command, work_dir)
+            } else {
+                run_powershell_encoded_hidden(&encoded_command, work_dir)
+            };
+            if let Err(error) = setup_result {
+                ensure_online();
+                let _ = tx.send(DaemonJobDone {
+                    note: if require_elevation {
+                        "需要管理员权限".into()
+                    } else {
+                        "启动项配置失败".into()
+                    },
+                    settings_note: error,
                 });
                 return;
             }
 
-            let mut status_line: Option<String> = None;
-            for _ in 0..100 {
-                thread::sleep(Duration::from_millis(400));
-                if let Ok(raw) = std::fs::read_to_string(&result_path) {
-                    let raw = raw.trim().to_string();
-                    if raw.starts_with("OK|") || raw.starts_with("ERR|") {
-                        status_line = Some(raw);
-                        break;
-                    }
+            for _ in 0..50 {
+                thread::sleep(Duration::from_millis(200));
+                if rpc(Request::Ping).is_ok() {
+                    break;
                 }
             }
-
-            let (note, settings_note) = match status_line.as_deref() {
-                Some(line) if line.starts_with("OK|") => {
-                    for _ in 0..50 {
-                        thread::sleep(Duration::from_millis(200));
-                        if rpc(Request::Ping).is_ok() {
-                            break;
-                        }
-                    }
-                    ensure_online();
-                    let st = rpc(Request::Status).ok().and_then(|r| r.status);
-                    if enable {
-                        if st.as_ref().map(|s| s.etw_active).unwrap_or(false) {
-                            (
-                                "ETW 已自动配置并运行".into(),
-                                format!(
-                                    "登录最高权限自启已开 · 事件 {}",
-                                    st.as_ref().map(|s| s.etw_events).unwrap_or(0)
-                                ),
-                            )
-                        } else {
-                            (
-                                "自启任务已写好".into(),
-                                format!(
-                                    "daemon 在线；ETW 会话：{}",
-                                    st.and_then(|s| s.etw_error)
-                                        .unwrap_or_else(|| "启动中，稍候看状态".into())
-                                ),
-                            )
-                        }
-                    } else {
-                        ("ETW 已关闭".into(), "已改回普通用户自启".into())
-                    }
-                }
-                Some(line) if line.starts_with("ERR|") => {
-                    ensure_online();
+            ensure_online();
+            let st = rpc(Request::Status).ok().and_then(|r| r.status);
+            let (note, settings_note) = if etw_enabled {
+                if st.as_ref().map(|s| s.etw_active).unwrap_or(false) {
                     (
-                        "自动配置失败".into(),
-                        line.trim_start_matches("ERR|").to_string(),
+                        "ETW 已自动配置并运行".into(),
+                        format!(
+                            "最高权限 daemon 已开 · 托盘自启 {} · 事件 {}",
+                            if tray_enabled { "已开" } else { "已关" },
+                            st.as_ref().map(|s| s.etw_events).unwrap_or(0)
+                        ),
+                    )
+                } else {
+                    (
+                        "自启任务已写好".into(),
+                        format!(
+                            "托盘自启 {}；ETW 会话：{}",
+                            if tray_enabled { "已开" } else { "已关" },
+                            st.and_then(|s| s.etw_error)
+                                .unwrap_or_else(|| "启动中，稍候看状态".into())
+                        ),
                     )
                 }
-                _ => {
-                    ensure_online();
-                    (
-                        "未完成（可能未点 UAC）".into(),
-                        "请再保存一次，弹窗出现时点「是」。服务已保持在线。".into(),
-                    )
-                }
+            } else {
+                (
+                    "启动项已更新".into(),
+                    format!(
+                        "ETW 已关 · 普通权限 daemon · 托盘自启 {}",
+                        if tray_enabled { "已开" } else { "已关" }
+                    ),
+                )
             };
-            let _ = std::fs::remove_file(&result_path);
-            let _ = std::fs::remove_file(&setup_ps1);
             let _ = tx.send(DaemonJobDone {
                 note,
                 settings_note,
@@ -1088,12 +1336,49 @@ fn spawn_daemon_process() -> Result<Child, String> {
     cmd.spawn().map_err(|e| format!("启动失败: {e}"))
 }
 
-/// Silent UAC: ShellExecuteW "runas" — no console flash.
+fn start_daemon_for_mode(etw_enabled: bool) -> Result<Option<Child>, String> {
+    if etw_enabled {
+        start_scheduled_daemon_task()?;
+        Ok(None)
+    } else {
+        spawn_daemon_process().map(Some)
+    }
+}
+
+fn start_scheduled_daemon_task() -> Result<(), String> {
+    let mut command = Command::new("schtasks.exe");
+    command.args(["/Run", "/TN", MONITOR_TASK_NAME]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("无法调用任务计划程序: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if stderr.is_empty() { stdout } else { stderr };
+    Err(if detail.is_empty() {
+        format!("启动计划任务 {MONITOR_TASK_NAME} 失败")
+    } else {
+        detail
+    })
+}
+
+/// Start an elevated process without a console and retain its process handle.
 #[cfg(windows)]
-fn shell_execute_runas(file: &Path, args: &str, work_dir: &Path) -> bool {
+fn shell_execute_runas_wait(file: &Path, args: &str, work_dir: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let file_w: Vec<u16> = file
@@ -1108,17 +1393,36 @@ fn shell_execute_runas(file: &Path, args: &str, work_dir: &Path) -> bool {
         .collect();
     let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
     let op: Vec<u16> = "runas\0".encode_utf16().collect();
-    unsafe {
-        let ret = ShellExecuteW(
-            None,
-            PCWSTR(op.as_ptr()),
-            PCWSTR(file_w.as_ptr()),
-            PCWSTR(args_w.as_ptr()),
-            PCWSTR(dir_w.as_ptr()),
-            SW_HIDE,
-        );
-        ret.0 as isize > 32
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(op.as_ptr()),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(args_w.as_ptr()),
+        lpDirectory: PCWSTR(dir_w.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
+        .map_err(|error| format!("UAC 启动失败或已取消: {error}"))?;
+    if info.hProcess.is_invalid() {
+        return Err("提升进程未返回有效句柄".into());
     }
+
+    let result = match unsafe { WaitForSingleObject(info.hProcess, 45_000) } {
+        WAIT_OBJECT_0 => {
+            let mut exit_code = 0;
+            match unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) } {
+                Ok(()) if exit_code == 0 => Ok(()),
+                Ok(()) => Err(format!("配置脚本执行失败（退出码 {exit_code}）")),
+                Err(error) => Err(format!("读取配置进程退出码失败: {error}")),
+            }
+        }
+        WAIT_TIMEOUT => Err("配置脚本执行超时".into()),
+        other => Err(format!("等待配置进程失败: {}", other.0)),
+    };
+    let _ = unsafe { CloseHandle(info.hProcess) };
+    result
 }
 
 fn find_powershell_host() -> Option<PathBuf> {
@@ -1149,89 +1453,109 @@ fn find_powershell_host() -> Option<PathBuf> {
     None
 }
 
-/// Temp self-contained setup script so elevation only needs `-File path` (reliable).
-fn write_etw_setup_temp_script(
-    enable: bool,
+fn startup_setup_script(
+    etw_enabled: bool,
+    tray_enabled: bool,
+    require_elevation: bool,
     daemon: &Path,
-    result_file: &Path,
-) -> Result<PathBuf, String> {
+    gui: &Path,
+) -> String {
     let daemon_s = daemon.display().to_string().replace('\'', "''");
+    let gui_s = gui.display().to_string().replace('\'', "''");
     let wd = daemon
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| ".".into())
         .replace('\'', "''");
-    let result_s = result_file.display().to_string().replace('\'', "''");
-    let cfg_dir = dirs_next_data_local()
-        .unwrap_or_else(|| PathBuf::from(r".\ACDF-data"))
-        .join("ACDF");
-    let cfg_path = cfg_dir.join("config.json");
-    let cfg_dir_s = cfg_dir.display().to_string().replace('\'', "''");
-    let cfg_path_s = cfg_path.display().to_string().replace('\'', "''");
-    let etw = if enable { "$true" } else { "$false" };
-    let run_level = if enable { "Highest" } else { "Limited" };
-    let body = format!(
+    let tray = if tray_enabled { "$true" } else { "$false" };
+    let need_admin = if require_elevation { "$true" } else { "$false" };
+    let run_level = if etw_enabled { "Highest" } else { "Limited" };
+    format!(
         r#"$ErrorActionPreference = 'Stop'
-$ResultFile = '{result_s}'
-function Write-Result([string]$s,[string]$m) {{
-  Set-Content -LiteralPath $ResultFile -Value ($s + '|' + $m) -Encoding utf8 -Force
-}}
 try {{
   $id = [Security.Principal.WindowsIdentity]::GetCurrent()
   $p = [Security.Principal.WindowsPrincipal]::new($id)
-  if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
+  if ({need_admin} -and -not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {{
     throw 'not elevated'
   }}
   $daemon = '{daemon_s}'
+  $gui = '{gui_s}'
   $wd = '{wd}'
-  $cfgDir = '{cfg_dir_s}'
-  $cfgPath = '{cfg_path_s}'
-  if (-not (Test-Path -LiteralPath $cfgDir)) {{ New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }}
-  $obj = [ordered]@{{}}
-  if (Test-Path -LiteralPath $cfgPath) {{
+  $taskName = 'ACDF-Monitor'
+  $trayTaskName = 'ACDF-Tray'
+  $account = $id.Name
+  $action = New-ScheduledTaskAction -Execute $daemon -WorkingDirectory $wd
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+  $trigger.Delay = 'PT5S'
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+  $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel {run_level}
+  Register-ScheduledTask -TaskName $taskName -Description 'ACDF monitoring daemon' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+
+  if ({tray}) {{
+    $trayAction = New-ScheduledTaskAction -Execute $gui -Argument '--tray' -WorkingDirectory (Split-Path $gui -Parent)
+    $trayTrigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+    $trayTrigger.Delay = 'PT8S'
+    $traySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $trayPrincipal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $trayTaskName -Description 'ACDF notification area GUI' -Action $trayAction -Trigger $trayTrigger -Settings $traySettings -Principal $trayPrincipal -Force | Out-Null
+  }} elseif (Get-ScheduledTask -TaskName $trayTaskName -EA SilentlyContinue) {{
+    Unregister-ScheduledTask -TaskName $trayTaskName -Confirm:$false
+  }}
+
+  $daemonFull = [IO.Path]::GetFullPath($daemon)
+  foreach ($candidate in @(Get-Process -Name 'acdf-daemon' -EA SilentlyContinue)) {{
     try {{
-      $old = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-      foreach ($prop in $old.PSObject.Properties) {{ $obj[$prop.Name] = $prop.Value }}
+      if ([IO.Path]::GetFullPath($candidate.Path) -eq $daemonFull) {{
+        Stop-Process -Id $candidate.Id -Force -EA SilentlyContinue
+      }}
     }} catch {{}}
   }}
-  $obj['etw_disk'] = {etw}
-  if (-not $obj.Contains('sample_interval_ms')) {{ $obj['sample_interval_ms'] = 500 }}
-  ($obj | ConvertTo-Json) | Set-Content -LiteralPath $cfgPath -Encoding UTF8
-  $taskName = 'ACDF-Monitor'
-  $user = $env:USERNAME
-  if (Get-ScheduledTask -TaskName $taskName -EA SilentlyContinue) {{
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
-  }}
-  $action = New-ScheduledTaskAction -Execute $daemon -WorkingDirectory $wd
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$user"
-  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel {run_level}
-  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-  Get-Process acdf-daemon -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
   Start-Sleep -Milliseconds 700
   Start-ScheduledTask -TaskName $taskName -EA SilentlyContinue
   Start-Sleep -Milliseconds 1000
   $t = Get-ScheduledTask -TaskName $taskName -EA SilentlyContinue
   if (-not $t) {{ throw 'task missing' }}
-  Write-Result 'OK' ("RunLevel=" + $t.Principal.RunLevel + ';etw={etw}')
+  exit 0
 }} catch {{
-  Write-Result 'ERR' $_.Exception.Message
   exit 1
 }}
 "#
-    );
-    let path = std::env::temp_dir().join(format!("acdf-etw-setup-{}.ps1", std::process::id()));
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
-    Ok(path)
+    )
 }
 
-fn dirs_next_data_local() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+fn powershell_encoded_command(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    base64_encode(&bytes)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(TABLE[(first >> 2) as usize] as char);
+        encoded.push(TABLE[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        encoded.push(if chunk.len() > 1 {
+            TABLE[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() > 2 {
+            TABLE[(third & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
 }
 
 #[cfg(windows)]
-fn run_powershell_script_elevated(script: &Path) -> bool {
-    let dir = script.parent().unwrap_or_else(|| Path::new("."));
+fn run_powershell_encoded_elevated(encoded_command: &str, work_dir: &Path) -> Result<(), String> {
     // Prefer WindowsPowerShell for runas: -WindowStyle Hidden is reliable.
     // pwsh sometimes still flashes a console under UAC elevation.
     let host = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -1240,19 +1564,64 @@ fn run_powershell_script_elevated(script: &Path) -> bool {
     } else if let Some(h) = find_powershell_host() {
         h
     } else {
-        return false;
+        return Err("未找到 PowerShell".into());
     };
-    // -WindowStyle Hidden first so console is never shown after UAC.
     let args = format!(
-        "-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-        script.display()
+        "-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded_command}"
     );
-    shell_execute_runas(&host, &args, dir)
+    shell_execute_runas_wait(&host, &args, work_dir)
+}
+
+#[cfg(windows)]
+fn run_powershell_encoded_hidden(encoded_command: &str, work_dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    let Some(host) = find_powershell_host() else {
+        return Err("未找到 PowerShell".into());
+    };
+    let mut child = Command::new(host)
+        .current_dir(work_dir)
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+        ])
+        .arg(encoded_command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|error| format!("无法启动配置脚本: {error}"))?;
+    for _ in 0..450 {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "配置脚本执行失败（退出码 {}）",
+                    status.code().unwrap_or(-1)
+                ));
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Err(format!("等待配置脚本失败: {error}")),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err("配置脚本执行超时".into())
 }
 
 #[cfg(not(windows))]
-fn run_powershell_script_elevated(_script: &Path) -> bool {
-    false
+fn run_powershell_encoded_elevated(_encoded_command: &str, _work_dir: &Path) -> Result<(), String> {
+    Err("当前平台不支持 PowerShell 提权".into())
+}
+
+#[cfg(not(windows))]
+fn run_powershell_encoded_hidden(_encoded_command: &str, _work_dir: &Path) -> Result<(), String> {
+    Err("当前平台不支持 PowerShell 启动项配置".into())
 }
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -1591,10 +1960,16 @@ impl eframe::App for App {
         // Close (X) → hide to tray; only tray「退出」really quits.
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.exit_requested {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.hidden_to_tray = true;
-                self.note = "已最小化到托盘 · 右键托盘可退出".into();
+                if self.tray.available() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    self.hidden_to_tray = true;
+                    self.note = "已最小化到托盘 · 右键托盘可退出".into();
+                } else {
+                    // A failed tray initialization must not leave an invisible
+                    // process with no user-visible exit path.
+                    self.exit_requested = true;
+                }
             }
         }
         self.poll_daemon_job();
@@ -2263,7 +2638,11 @@ impl App {
                     self.ask_undeploy_protect = true;
                 }
                 ui.add_space(8.0);
-                let dismount_label = if self.dismount_busy { "卸盘中…" } else { "卸下内存盘" };
+                let dismount_label = if self.dismount_busy {
+                    "卸盘中…"
+                } else {
+                    "卸下内存盘"
+                };
                 let dismount_enabled = !self.deploy_busy && !self.dismount_busy && ram_drive;
                 ui.add_enabled_ui(dismount_enabled, |ui| {
                     if btn(ui, dismount_label).clicked() {
@@ -2316,46 +2695,103 @@ impl App {
         });
 
         ui.add_space(14.0);
-        // --- ACDF guardian: daemon-controlled, Frida remains isolated in its worker. ---
+        // Trigger protection drops only logs INSERT rows; Frida is read-only telemetry.
         card().show(ui, |ui| {
-            section_title(ui, "ACDF 守护器", "自动覆盖全部 Codex · 独立进程");
+            section_title(ui, "ACDF 日志保护", "SQLite trigger + 内存统计");
             ui.label(
-                RichText::new("实验模式：对 .codex\\logs_*.sqlite* 写入返回假成功；SQLite 多进程可能临时出现 I/O 错误。")
+                RichText::new("只处理 logs_*.sqlite 的 INSERT；state、goals、memories 数据库不会被修改。")
                     .size(12.0)
-                    .color(AMBER),
+                    .color(TEXT),
             );
             let guardian = self.status.as_ref().map(|s| s.guardian.clone()).unwrap_or_default();
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let total = guardian.codex_pids.len();
                 let covered = guardian.attached_pids.len();
-                let (text, color) = if guardian.enabled && guardian.running && total == 0 {
-                    ("运行中 · 等待 Codex".to_string(), GREEN)
-                } else if guardian.enabled && guardian.running && covered == total {
-                    (format!("已覆盖 {covered}/{total} 个 Codex"), GREEN)
-                } else if guardian.enabled && guardian.running {
-                    (format!("正在覆盖 {covered}/{total} 个 Codex"), AMBER)
-                } else if guardian.enabled {
+                let (text, color) = if !guardian.enabled {
+                    ("守护器未启用 · 已安装 trigger 状态未知".to_string(), MUTED)
+                } else if !guardian.running {
                     ("已启用 · guardian 未运行".to_string(), RED)
+                } else if !guardian.trigger_active {
+                    ("运行中 · 等待 logs 数据库和 trigger".to_string(), AMBER)
+                } else if total == 0 {
+                    ("trigger 已验证 · 等待 Codex".to_string(), GREEN)
+                } else if covered == total {
+                    (format!("保护已生效 · 观察器 {covered}/{total}"), GREEN)
                 } else {
-                    ("未启用".to_string(), MUTED)
+                    (format!("trigger 已验证 · 观察器 {covered}/{total}"), AMBER)
                 };
                 ui.label(RichText::new(text).size(12.0).color(color));
             });
             ui.add_space(8.0);
             ui.label(
                 RichText::new(format!(
-                    "累计阻止主机写调用 {} 次 · {:.2} MiB\n抑制刷新 {} 次 · 匹配句柄 {} 次 · 挂载会话 {} 次\n当前跟踪 {} 个句柄（这些数字不是 SSD 物理 NAND 擦除次数）",
-                    guardian.dropped_write_calls,
-                    guardian.dropped_bytes as f64 / 1048576.0,
-                    guardian.suppressed_flush_calls,
-                    guardian.matched_handles,
+                    "所有已挂载 Codex 合计：日志 {} 条 · 逻辑 {:.2} MiB\n观察器会话 {} 次 · trigger 安装 {} 次 · 统计落盘 {} 次",
+                    guardian.observed_log_entries,
+                    guardian.observed_log_bytes as f64 / 1048576.0,
                     guardian.attach_sessions,
-                    guardian.tracked_handles,
+                    guardian.trigger_installs,
+                    guardian.checkpoint_writes,
                 ))
                 .size(13.0)
                 .color(TEXT),
             );
+            ui.label(
+                RichText::new(
+                    "这些是 Codex 构造的逻辑日志条数/字节，只用于证明命中；不是物理写入、NAND 写入或擦除次数。",
+                )
+                .size(11.0)
+                .color(MUTED),
+            );
+            ui.add_space(6.0);
+            let io_color = if guardian.observed_log_write_calls == 0 {
+                GREEN
+            } else {
+                AMBER
+            };
+            ui.label(
+                RichText::new(format!(
+                    "日志文件 NT I/O：写提交 {} 次 · {:.3} MiB · flush {} 次\n文件映射 {} 次 · 当前句柄 {} · 累计发现句柄 {}",
+                    guardian.observed_log_write_calls,
+                    guardian.observed_log_write_bytes as f64 / 1048576.0,
+                    guardian.observed_log_flush_calls,
+                    guardian.observed_log_mapped_views,
+                    guardian.tracked_log_handles,
+                    guardian.observed_log_handle_discoveries,
+                ))
+                .size(12.0)
+                .color(io_color),
+            );
+            ui.label(
+                RichText::new(
+                    "NT 写提交是实际文件写请求；文件映射次数本身不是写盘。内核缓存和映射回写仍需 ETW 验证。",
+                )
+                .size(11.0)
+                .color(MUTED),
+            );
+            if let Some(path) = guardian.protected_database.as_deref() {
+                ui.label(
+                    RichText::new(format!("受保护数据库  {path}"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+            if guardian.dropped_write_calls > 0
+                || guardian.dropped_bytes > 0
+                || guardian.suppressed_flush_calls > 0
+            {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "历史危险实验（不再启用）：假返回写调用 {} 次 · {:.2} MiB · 刷新 {} 次",
+                        guardian.dropped_write_calls,
+                        guardian.dropped_bytes as f64 / 1048576.0,
+                        guardian.suppressed_flush_calls,
+                    ))
+                    .size(11.0)
+                    .color(AMBER),
+                );
+            }
             if let Some(error) = guardian.last_error.as_deref() {
                 ui.add_space(6.0);
                 ui.label(RichText::new(error).size(11.0).color(RED));
@@ -2363,18 +2799,21 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if guardian.enabled {
-                    if btn(ui, "停止 ACDF 守护器").clicked() {
+                    if btn(ui, "停止自动守护").clicked() {
                         self.set_guardian(false);
                     }
-                } else if btn_pri(ui, "启用 ACDF 守护器").clicked() {
+                } else if btn_pri(ui, "启用 ACDF 日志保护").clicked() {
                     self.set_guardian(true);
                 }
                 ui.add_space(8.0);
-                if btn(ui, "监视 logs 大小").clicked() {
+                if btn(ui, "查看 logs 文件占用")
+                    .on_hover_text("文件分配大小可能不缩小；应结合逻辑条数和数据库行数判断")
+                    .clicked()
+                {
                     self.start_measure_logs();
                 }
                 ui.add_space(8.0);
-                if btn(ui, "打开实验目录").clicked() {
+                if btn(ui, "打开工具目录").clicked() {
                     if let Some(dir) = find_exp_hook_dir() {
                         let _ = Command::new("explorer").arg(dir.to_string_lossy().as_ref()).spawn();
                     } else {
@@ -2399,9 +2838,9 @@ impl App {
                 self.cfg.codex_hook_enabled = enabled;
                 self.settings.codex_hook_enabled = enabled;
                 self.hook_note = if enabled {
-                    "ACDF 守护器已启用；daemon 将自动覆盖全部 Codex。".into()
+                    "ACDF 日志保护已启用；daemon 将自动安装/验证 trigger，并启动只读观察器。".into()
                 } else {
-                    "ACDF 守护器已停止。".into()
+                    "自动守护已停止；已经安装的持久 trigger 不会被自动删除。".into()
                 };
                 self.last_poll = Instant::now() - Duration::from_secs(5);
             }
@@ -2455,6 +2894,7 @@ impl App {
                 if let Some(c) = r.config {
                     self.settings = c.clone();
                     self.cfg = c;
+                    self.tray.set_silent(self.cfg.silent_mode);
                     self.settings_dirty = false;
                     self.settings_note = "已从 daemon 加载".into();
                     return;
@@ -2466,6 +2906,7 @@ impl App {
         if let Ok(c) = Config::load() {
             self.settings = c.clone();
             self.cfg = c;
+            self.tray.set_silent(self.cfg.silent_mode);
         }
         self.settings_dirty = false;
         self.settings_note = "daemon 离线 · 已读本地 config.json".into();
@@ -2481,16 +2922,20 @@ impl App {
         self.settings.read_sustain_sec = self.settings.read_sustain_sec.max(1);
         self.settings.cooldown_sec = self.settings.cooldown_sec.max(5);
 
-        let etw_changed = self.settings.etw_disk != self.cfg.etw_disk;
+        let previous_etw = self.cfg.etw_disk;
+        let etw_changed = self.settings.etw_disk != previous_etw;
+        let tray_changed = self.settings.start_gui_at_login != self.cfg.start_gui_at_login;
         let etw_on_but_dead =
             self.settings.etw_disk && self.status.as_ref().map(|s| !s.etw_active).unwrap_or(true);
         let want_etw = self.settings.etw_disk;
+        let want_tray = self.settings.start_gui_at_login;
 
         match rpc(Request::SaveConfig {
             config: self.settings.clone(),
         }) {
             Ok(r) if r.ok => {
                 self.cfg = self.settings.clone();
+                self.tray.set_silent(self.cfg.silent_mode);
                 self.settings_dirty = false;
             }
             Ok(r) => {
@@ -2500,6 +2945,7 @@ impl App {
             Err(_) => match self.settings.save() {
                 Ok(()) => {
                     self.cfg = self.settings.clone();
+                    self.tray.set_silent(self.cfg.silent_mode);
                     self.settings_dirty = false;
                 }
                 Err(e) => {
@@ -2509,12 +2955,10 @@ impl App {
             },
         }
 
-        // Checking ETW = fully auto: UAC once + Highest logon task + start (no manual script).
-        // Also re-run if already on but ETW dead / task never registered.
-        if want_etw && (etw_changed || etw_on_but_dead) {
-            self.begin_etw_permanent_autostart(true);
-        } else if !want_etw && etw_changed {
-            self.begin_etw_permanent_autostart(false);
+        // Reconcile both startup tasks. Turning ETW on, or replacing an old
+        // Highest task while turning it off, requires one UAC confirmation.
+        if etw_changed || tray_changed || etw_on_but_dead {
+            self.begin_startup_configuration(want_etw, want_tray, want_etw || previous_etw);
         } else {
             self.note = "设置已保存".into();
             self.settings_note = "已保存".into();
@@ -2523,6 +2967,53 @@ impl App {
     }
 
     fn page_settings(&mut self, ui: &mut egui::Ui) {
+        self.settings_toolbar(ui);
+        ui.add_space(10.0);
+
+        self.settings_runtime_card(ui);
+        ui.add_space(10.0);
+
+        let mut dirty = false;
+        let full = ui.available_width();
+        let gap = 12.0;
+        let half = ((full - gap) * 0.5).max(280.0);
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(half, 0.0),
+                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
+                |ui| {
+                    ui.set_min_width(half);
+                    ui.set_max_width(half);
+                    dirty |= self.settings_sampling_card(ui);
+                    ui.add_space(8.0);
+                    dirty |= self.settings_alert_thresholds_card(ui);
+                    ui.add_space(8.0);
+                    dirty |= self.settings_app_thresholds_card(ui);
+                },
+            );
+
+            ui.add_space(gap);
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(half, 0.0),
+                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
+                |ui| {
+                    ui.set_min_width(half);
+                    ui.set_max_width(half);
+                    dirty |= self.settings_features_card(ui);
+                    ui.add_space(8.0);
+                    self.settings_paths_card(ui);
+                },
+            );
+        });
+
+        if dirty {
+            self.settings_dirty = true;
+        }
+    }
+
+    fn settings_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if btn(ui, "重新加载").clicked() {
                 self.load_settings_from_daemon();
@@ -2544,271 +3035,320 @@ impl App {
                 ui.label(RichText::new(&self.settings_note).size(12.0).color(MUTED));
             }
         });
-        ui.add_space(10.0);
+    }
 
-        let mut dirty = false;
-        let full = ui.available_width();
-        let gap = 12.0;
-        let half = ((full - gap) * 0.5).max(280.0);
-
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(half, 0.0),
-                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
-                |ui| {
-                    ui.set_min_width(half);
-                    ui.set_max_width(half);
-                    card().show(ui, |ui| {
-                        section_title(ui, "采样与冷却", "");
-                        let mut ms = self.settings.sample_interval_ms as f32;
-                        let mut cd = self.settings.cooldown_sec as f32;
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("采样").size(12.0).color(MUTED));
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut ms, 200.0..=2000.0)
-                                            .suffix(" ms")
-                                            .min_decimals(0),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.sample_interval_ms = ms.round() as u32;
-                                    dirty = true;
-                                }
-                            });
-                            ui.add_space(10.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("冷却").size(12.0).color(MUTED));
-                                if ui
-                                    .add(egui::Slider::new(&mut cd, 10.0..=600.0).suffix(" s"))
-                                    .changed()
-                                {
-                                    self.settings.cooldown_sec = cd.round() as u32;
-                                    dirty = true;
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(8.0);
-                    card().show(ui, |ui| {
-                        section_title(ui, "告警阈值", "超阈并持续");
-                        let mut wb =
-                            (self.settings.write_bytes_threshold as f64) / (1024.0 * 1024.0);
-                        let mut wi = self.settings.write_iops_threshold as f32;
-                        let mut ws = self.settings.write_sustain_sec as f32;
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("写盘").size(12.0).color(MUTED));
-                                if ui
-                                    .add(egui::Slider::new(&mut wb, 1.0..=200.0).suffix(" MB/s"))
-                                    .changed()
-                                {
-                                    self.settings.write_bytes_threshold =
-                                        (wb * 1024.0 * 1024.0).round() as u64;
-                                    dirty = true;
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("IOPS").size(12.0).color(MUTED));
-                                if ui
-                                    .add(egui::Slider::new(&mut wi, 50.0..=5000.0).suffix("/s"))
-                                    .changed()
-                                {
-                                    self.settings.write_iops_threshold = f64::from(wi);
-                                    dirty = true;
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("持续").size(12.0).color(MUTED));
-                                if ui
-                                    .add(egui::Slider::new(&mut ws, 1.0..=30.0).suffix(" s"))
-                                    .changed()
-                                {
-                                    self.settings.write_sustain_sec = ws.round() as u32;
-                                    dirty = true;
-                                }
-                            });
-                        });
-                        ui.add_space(6.0);
-                        let mut rb =
-                            (self.settings.read_bytes_threshold as f64) / (1024.0 * 1024.0);
-                        let mut rs = self.settings.read_sustain_sec as f32;
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("扫盘").size(12.0).color(MUTED));
-                                if ui
-                                    .add(egui::Slider::new(&mut rb, 5.0..=500.0).suffix(" MB/s"))
-                                    .changed()
-                                {
-                                    self.settings.read_bytes_threshold =
-                                        (rb * 1024.0 * 1024.0).round() as u64;
-                                    dirty = true;
-                                }
-                            });
-                            ui.add_space(8.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("持续").size(12.0).color(MUTED));
-                                if ui
-                                    .add(egui::Slider::new(&mut rs, 1.0..=30.0).suffix(" s"))
-                                    .changed()
-                                {
-                                    self.settings.read_sustain_sec = rs.round() as u32;
-                                    dirty = true;
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(8.0);
-                    card().show(ui, |ui| {
-                        section_title(
-                            ui,
-                            "单应用阈值",
-                            "单个应用持续超标才报警",
-                        );
-                        let mut awb =
-                            (self.settings.app_write_bytes_threshold as f64) / (1024.0 * 1024.0);
-                        let mut arb =
-                            (self.settings.app_read_bytes_threshold as f64) / (1024.0 * 1024.0);
-                        let mut aratio = self.settings.app_read_write_ratio as f32;
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("单写").size(12.0).color(MUTED));
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut awb, 0.2..=50.0).suffix(" MB/s"),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.app_write_bytes_threshold =
-                                        (awb * 1024.0 * 1024.0).round() as u64;
-                                    dirty = true;
-                                }
-                            });
-                            ui.add_space(10.0);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("单读").size(12.0).color(MUTED));
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut arb, 1.0..=500.0).suffix(" MB/s"),
-                                    )
-                                    .changed()
-                                {
-                                    self.settings.app_read_bytes_threshold =
-                                        (arb * 1024.0 * 1024.0).round() as u64;
-                                    dirty = true;
-                                }
-                            });
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("读/写比").size(12.0).color(MUTED));
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut aratio, 1.0..=20.0)
-                                        .min_decimals(1)
-                                        .max_decimals(1),
-                                )
-                                .changed()
-                            {
-                                self.settings.app_read_write_ratio = f64::from(aratio);
-                                dirty = true;
-                            }
-                        });
-                        ui.label(
-                            RichText::new("告警显示该应用持续期平均速度；持续秒数沿用上面的「持续」设置。")
-                                .size(11.0)
-                                .color(MUTED),
-                        );
-                    });
-                },
-            );
-
-            ui.add_space(gap);
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(half, 0.0),
-                egui::Layout::top_down(egui::Align::Min).with_cross_justify(true),
-                |ui| {
-                    ui.set_min_width(half);
-                    ui.set_max_width(half);
-                    card().show(ui, |ui| {
-                        section_title(ui, "功能开关", "保存可重启/弹 UAC");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
-                            dirty |= ui
-                                .checkbox(&mut self.settings.persist_stats, "告警落盘")
-                                .on_hover_text("stats.jsonl")
-                                .changed();
-                            dirty |= ui
-                                .checkbox(&mut self.settings.codex_notify, "Codex 提示")
-                                .on_hover_text("仅提示 logs_*，不屏蔽")
-                                .changed();
-                            dirty |= ui
-                                .checkbox(&mut self.settings.codex_logs_ram, "logs 防护")
-                                .on_hover_text("Codex 页一键部署内存盘")
-                                .changed();
-                        });
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            dirty |= ui
-                                .checkbox(
-                                    &mut self.settings.etw_disk,
-                                    "ETW 磁盘（永久管理员自启）",
-                                )
-                                .on_hover_text(
-                                    "勾选并保存：UAC 一次 → 登录任务 Highest，以后开机自动提权跑 ETW",
-                                )
-                                .changed();
-                            if let Some(s) = &self.status {
-                                let (txt, col) = if s.etw_active {
-                                    (format!("运行中 · 事件 {}", s.etw_events), GREEN)
-                                } else if s.etw_disk {
-                                    ("未运行".into(), AMBER)
-                                } else {
-                                    ("关".into(), MUTED)
-                                };
-                                ui.label(RichText::new(txt).size(12.0).color(col));
-                            }
-                        });
-                        ui.label(
-                            RichText::new(
-                                "保存时写入计划任务 ACDF-Monitor。取消勾选并保存 → 改回普通用户自启。",
-                            )
-                            .size(11.0)
-                            .color(MUTED),
-                        );
-                    });
-                    ui.add_space(8.0);
-                    card().show(ui, |ui| {
-                        section_title(ui, "路径", "");
-                        ui.label(
-                            RichText::new(format!("配置  {}", Config::path().display()))
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                        ui.label(
-                            RichText::new(format!("数据  {}", self.settings.data_dir.display()))
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                        ui.label(
-                            RichText::new(format!("Codex {}", self.settings.codex_home.display()))
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                    });
-                },
+    fn settings_runtime_card(&self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            section_title(ui, "运行与权限", "启动链路状态");
+            ui.horizontal_wrapped(|ui| {
+                let daemon_online = self.status.as_ref().map(|s| s.running).unwrap_or(false);
+                let daemon_text = if daemon_online { "daemon 在线" } else { "daemon 离线" };
+                ui.label(
+                    RichText::new(daemon_text)
+                        .size(12.0)
+                        .color(if daemon_online { GREEN } else { AMBER }),
+                );
+                ui.separator();
+                let etw_text = match self.status.as_ref() {
+                    Some(s) if s.etw_active => format!("ETW 运行中 · {} 事件", s.etw_events),
+                    Some(s) if s.etw_disk => "ETW 已配置 · 等待最高权限任务".into(),
+                    _ => "ETW 未启用".into(),
+                };
+                ui.label(
+                    RichText::new(etw_text)
+                        .size(12.0)
+                        .color(if self.status.as_ref().map(|s| s.etw_active).unwrap_or(false) {
+                            GREEN
+                        } else if self.settings.etw_disk {
+                            AMBER
+                        } else {
+                            MUTED
+                        }),
+                );
+                ui.separator();
+                let tray_text = if self.settings.start_gui_at_login {
+                    format!("托盘登录自启 · {TRAY_TASK_NAME}")
+                } else {
+                    "托盘登录自启已关".into()
+                };
+                ui.label(
+                    RichText::new(tray_text)
+                        .size(12.0)
+                        .color(if self.settings.start_gui_at_login { GREEN } else { MUTED }),
+                );
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "ETW 开启后，GUI 只请求 ACDF-Monitor 计划任务，不会用普通权限 daemon 抢占互斥锁。",
+                )
+                .size(11.0)
+                .color(MUTED),
             );
         });
+    }
 
-        if dirty {
-            self.settings_dirty = true;
-        }
+    fn settings_sampling_card(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        card().show(ui, |ui| {
+            section_title(ui, "采样与冷却", "");
+            let mut ms = self.settings.sample_interval_ms as f32;
+            let mut cd = self.settings.cooldown_sec as f32;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("采样").size(12.0).color(MUTED));
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut ms, 200.0..=2000.0)
+                                .suffix(" ms")
+                                .min_decimals(0),
+                        )
+                        .changed()
+                    {
+                        self.settings.sample_interval_ms = ms.round() as u32;
+                        dirty = true;
+                    }
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("冷却").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut cd, 10.0..=600.0).suffix(" s"))
+                        .changed()
+                    {
+                        self.settings.cooldown_sec = cd.round() as u32;
+                        dirty = true;
+                    }
+                });
+            });
+        });
+        dirty
+    }
+
+    fn settings_alert_thresholds_card(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        card().show(ui, |ui| {
+            section_title(ui, "整盘阈值", "总读写持续超标");
+            let mut wb = self.settings.write_bytes_threshold as f64 / (1024.0 * 1024.0);
+            let mut wi = self.settings.write_iops_threshold as f32;
+            let mut ws = self.settings.write_sustain_sec as f32;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("写盘").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut wb, 1.0..=200.0).suffix(" MB/s"))
+                        .changed()
+                    {
+                        self.settings.write_bytes_threshold = (wb * 1024.0 * 1024.0).round() as u64;
+                        dirty = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("IOPS").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut wi, 50.0..=5000.0).suffix("/s"))
+                        .changed()
+                    {
+                        self.settings.write_iops_threshold = f64::from(wi);
+                        dirty = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("持续").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut ws, 1.0..=30.0).suffix(" s"))
+                        .changed()
+                    {
+                        self.settings.write_sustain_sec = ws.round() as u32;
+                        dirty = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let mut rb = self.settings.read_bytes_threshold as f64 / (1024.0 * 1024.0);
+            let mut rs = self.settings.read_sustain_sec as f32;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("扫盘").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut rb, 5.0..=500.0).suffix(" MB/s"))
+                        .changed()
+                    {
+                        self.settings.read_bytes_threshold = (rb * 1024.0 * 1024.0).round() as u64;
+                        dirty = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("持续").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut rs, 1.0..=30.0).suffix(" s"))
+                        .changed()
+                    {
+                        self.settings.read_sustain_sec = rs.round() as u32;
+                        dirty = true;
+                    }
+                });
+            });
+        });
+        dirty
+    }
+
+    fn settings_app_thresholds_card(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        card().show(ui, |ui| {
+            section_title(ui, "单应用阈值", "单个应用持续超标才报警");
+            let mut awb = self.settings.app_write_bytes_threshold as f64 / (1024.0 * 1024.0);
+            let mut arb = self.settings.app_read_bytes_threshold as f64 / (1024.0 * 1024.0);
+            let mut aratio = self.settings.app_read_write_ratio as f32;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("单写").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut awb, 0.2..=50.0).suffix(" MB/s"))
+                        .changed()
+                    {
+                        self.settings.app_write_bytes_threshold =
+                            (awb * 1024.0 * 1024.0).round() as u64;
+                        dirty = true;
+                    }
+                });
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("单读").size(12.0).color(MUTED));
+                    if ui
+                        .add(egui::Slider::new(&mut arb, 1.0..=500.0).suffix(" MB/s"))
+                        .changed()
+                    {
+                        self.settings.app_read_bytes_threshold =
+                            (arb * 1024.0 * 1024.0).round() as u64;
+                        dirty = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("读/写比").size(12.0).color(MUTED));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut aratio, 1.0..=20.0)
+                            .min_decimals(1)
+                            .max_decimals(1),
+                    )
+                    .changed()
+                {
+                    self.settings.app_read_write_ratio = f64::from(aratio);
+                    dirty = true;
+                }
+            });
+            ui.label(
+                RichText::new("告警显示该应用持续期平均速度；持续秒数沿用上面的「持续」设置。")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        });
+        dirty
+    }
+
+    fn settings_features_card(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        card().show(ui, |ui| {
+            section_title(ui, "功能与启动", "保存后自动同步");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                dirty |= ui
+                    .checkbox(
+                        &mut self.settings.full_disk_write_alert,
+                        "全盘写入报警",
+                    )
+                    .on_hover_text("默认关闭；关闭后只保留 ETW 单应用写盘报警")
+                    .changed();
+                dirty |= ui
+                    .checkbox(
+                        &mut self.settings.full_disk_read_alert,
+                        "全盘读取报警",
+                    )
+                    .on_hover_text("默认关闭；关闭后只保留 ETW 单应用读盘报警")
+                    .changed();
+                dirty |= ui
+                    .checkbox(&mut self.settings.persist_stats, "告警落盘")
+                    .on_hover_text("stats.jsonl")
+                    .changed();
+                dirty |= ui
+                    .checkbox(&mut self.settings.codex_notify, "Codex 提示")
+                    .on_hover_text("仅提示 logs_*，不屏蔽")
+                    .changed();
+                dirty |= ui
+                    .checkbox(&mut self.settings.silent_mode, "静默模式")
+                    .on_hover_text("继续采集和记录，但不发送系统通知")
+                    .changed();
+                dirty |= ui
+                    .checkbox(&mut self.settings.codex_logs_ram, "logs 防护")
+                    .on_hover_text("Codex 页一键部署内存盘")
+                    .changed();
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            dirty |= ui
+                .checkbox(
+                    &mut self.settings.start_gui_at_login,
+                    "登录后启动托盘 GUI",
+                )
+                .on_hover_text(
+                    "注册普通权限 ACDF-Tray 任务，以 --tray 隐藏启动；托盘可随时唤回窗口",
+                )
+                .changed();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                dirty |= ui
+                    .checkbox(
+                        &mut self.settings.etw_disk,
+                        "ETW 磁盘（最高权限后台任务）",
+                    )
+                    .on_hover_text(
+                        "勾选并保存：UAC 一次 → ACDF-Monitor Highest；GUI 本身仍保持普通权限",
+                    )
+                    .changed();
+                if let Some(s) = &self.status {
+                    let (txt, col) = if s.etw_active {
+                        (format!("运行中 · 事件 {}", s.etw_events), GREEN)
+                    } else if s.etw_disk {
+                        ("等待任务/会话".into(), AMBER)
+                    } else {
+                        ("关".into(), MUTED)
+                    };
+                    ui.label(RichText::new(txt).size(12.0).color(col));
+                }
+            });
+            ui.label(
+                RichText::new(format!(
+                    "保存会同步 {MONITOR_TASK_NAME}（后台）与 {TRAY_TASK_NAME}（托盘）两个登录任务。"
+                ))
+                .size(11.0)
+                .color(MUTED),
+            );
+        });
+        dirty
+    }
+
+    fn settings_paths_card(&self, ui: &mut egui::Ui) {
+        card().show(ui, |ui| {
+            section_title(ui, "路径与诊断", "只读");
+            for (label, path) in [
+                ("配置", Config::path()),
+                ("数据", self.settings.data_dir.clone()),
+                ("Codex", self.settings.codex_home.clone()),
+            ] {
+                ui.label(
+                    RichText::new(format!("{label:<5}{}", path.display()))
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
+        });
     }
 
     fn page_about(&mut self, ui: &mut egui::Ui) {
@@ -2838,7 +3378,7 @@ impl App {
             }
             ui.add_space(8.0);
             ui.label(
-                RichText::new("杀进程需 PID+进程名校验 · 设置可在线改阈值")
+                RichText::new("通知不提供杀进程入口 · 设置可在线改阈值")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -2922,7 +3462,11 @@ impl App {
                     }
                     Err(e) => {
                         self.codex_note_err = true;
-                        let log_name = if was_dismount { "last-dismount.log" } else { "last-deploy.log" };
+                        let log_name = if was_dismount {
+                            "last-dismount.log"
+                        } else {
+                            "last-deploy.log"
+                        };
                         self.codex_note = format!(
                             "{e}\n\n提示: daemon 需在听 17865；操作很慢时请等 UAC，勿连点。\n完整日志: %LOCALAPPDATA%\\ACDF\\{log_name}"
                         );
@@ -3012,7 +3556,51 @@ impl App {
     }
 }
 
-fn main() -> eframe::Result<()> {
+fn run_tray_bootstrap(tray: TrayController) -> Option<TrayController> {
+    #[cfg(windows)]
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, TranslateMessage,
+    };
+
+    loop {
+        loop {
+            match tray.events.try_recv() {
+                Ok(TrayCommand::Show) => return Some(tray),
+                Ok(TrayCommand::Quit) => return None,
+                Ok(TrayCommand::ToggleSilent) => {
+                    let desired = tray.tray_silent.is_checked();
+                    match persist_silent_mode(desired) {
+                        Ok(_) => tray.set_silent(desired),
+                        Err(_) => tray.set_silent(!desired),
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Some(tray),
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::MSG;
+            let mut message = MSG::default();
+            let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+            if result.0 < 0 {
+                return Some(tray);
+            }
+            if result.0 == 0 {
+                return None;
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        #[cfg(not(windows))]
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn run_gui(tray: Option<TrayController>) -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 760.0])
@@ -3023,10 +3611,41 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         APP_NAME,
         opts,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             apply_theme(&cc.egui_ctx);
-            Ok(Box::new(App::default()))
+            Ok(Box::new(App::new(&cc.egui_ctx, tray)))
         }),
     )
+}
+
+fn main() -> eframe::Result<()> {
+    let start_hidden = std::env::args_os().skip(1).any(|arg| {
+        let arg = arg.to_string_lossy();
+        arg.eq_ignore_ascii_case("--tray") || arg.eq_ignore_ascii_case("--background")
+    });
+    let _instance = match claim_gui_instance() {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            // A singleton failure must not make the normal GUI inaccessible.
+            eprintln!("{error}");
+            None
+        }
+    };
+
+    if start_hidden {
+        let cfg = Config::load().unwrap_or_default();
+        let tray = TrayController::new(None, cfg.silent_mode);
+        if tray.available() {
+            tray.start_external_show_listener();
+            return match run_tray_bootstrap(tray) {
+                Some(tray) => run_gui(Some(tray)),
+                None => Ok(()),
+            };
+        }
+        eprintln!("ACDF tray initialization failed; hidden startup will not open the GUI");
+        return Ok(());
+    }
+    run_gui(None)
 }

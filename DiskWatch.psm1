@@ -1,4 +1,4 @@
-# ACDF (Anti Codex Disk Fxxk) - 高频写盘/扫盘监控 + codex 屏蔽(需确认)
+# ACDF (Anti Codex Disk Fxxk) - 高频写盘/扫盘监控 + codex 日志检测/还原
 #
 # 设计原则:
 #   1) 监控本身写盘强度严格 < 1 KB/分钟 (只在告警时落 stats, 平时全内存)
@@ -31,7 +31,7 @@ $script:DefaultConfig = @{
     PersistStats        = $false
     StatSampleEveryN    = 30       # 每 N 次循环持久一次 (开启时才生效)
 
-    # codex 屏蔽 (默认 OFF; 仅用户确认后执行, Init/query/handler 永不自动 shield)
+    # codex 日志检测 (默认 OFF; 旧版硬屏蔽已移除, 仅保留检测和历史备份还原)
     CodexShield         = $false
     CodexHome           = Join-Path $env:USERPROFILE '.codex'
     CodexBackupDir      = $null
@@ -472,42 +472,8 @@ function Invoke-CodexShield {
     if (-not $actions) { return @() }
     if ($DryRun) { return $actions }
 
-    $names = ($actions | ForEach-Object { $_.Name }) -join ', '
-    $ok = Test-DiskWatchConfirm -Title 'ACDF: codex 屏蔽' `
-        -Message "将备份并占位以下 codex 文件 (会停止 codex 进程):`n$names`n是否继续?" -Force:$Force
-    if (-not $ok) {
-        Write-WatchLog 'codex' 'shield cancelled by user'
-        return @()
-    }
-
-    $bkSub = Join-Path $script:Config.CodexBackupDir (Get-Date -Format yyyyMMdd-HHmmss)
-    New-Item -ItemType Directory -Path $bkSub -Force | Out-Null
-
-    $codexProcs = Get-Process -Name 'codex' -ErrorAction SilentlyContinue
-    if ($codexProcs) {
-        foreach ($p in $codexProcs) {
-            try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch {}
-        }
-        Write-WatchLog 'codex' ("killed codex PIDs: " + ($codexProcs.Id -join ','))
-    }
-
-    foreach ($a in $actions) {
-        try {
-            Copy-Item -LiteralPath $a.Path -Destination $bkSub -Force
-            if ((Get-Item -LiteralPath $a.Path) -is [System.IO.FileInfo]) {
-                Set-ItemProperty -LiteralPath $a.Path -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
-                Remove-Item -LiteralPath $a.Path -Force
-            }
-            New-Item -ItemType Directory -Path $a.Path -Force | Out-Null
-            Write-WatchLog 'codex' ("shielded: $($a.Name) (was $($a.SizeMB) MB)")
-        } catch {
-            Write-WatchLog 'codex' ("shield FAILED $($a.Name): $($_.Exception.Message)")
-        }
-    }
-
-    Send-Toast -Title 'ACDF: codex 写盘已屏蔽' `
-               -Body ("已占位: $names`n备份: $bkSub`nGUI 里可还原")
-    return $actions
+    Write-WatchLog 'codex' 'legacy shield blocked: destructive mode was removed'
+    throw 'ACDF 已移除旧版 codex 硬屏蔽；请使用 Rust Guardian 或 logs RAM 防护。'
 }
 
 function Restore-DiskWatchCodex {
@@ -663,7 +629,7 @@ function Start-DiskWatch {
                 }
             } else { $readHit = 0; $firstReadHit = [datetime]::MinValue }
 
-            # codex 周期扫描: 仅 DryRun 检测, 发现则 Toast/log 提示, 绝不自动 shield
+            # codex 周期扫描: 仅 DryRun 检测, 发现则 Toast/log 提示, 绝不修改文件
             if ($script:Config.CodexShield -and `
                 ((Get-Date) - $lastCodexScan).TotalSeconds -gt $script:Config.CodexScanPeriod) {
                 $lastCodexScan = Get-Date
@@ -674,7 +640,7 @@ function Start-DiskWatch {
                     if (((Get-Date) - $lastCodexNotify).TotalSeconds -gt $script:Config.CooldownSec) {
                         $lastCodexNotify = Get-Date
                         Send-Toast -Title 'ACDF: codex 日志文件' `
-                            -Body "检测到 codex 写盘文件: $names`n请打开 GUI 手动屏蔽 (不会自动处理)"
+                            -Body "检测到 codex 写盘文件: $names`n请使用 Rust GUI 的 Guardian 或 logs RAM 防护"
                     }
                 }
             }

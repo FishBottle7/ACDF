@@ -1,80 +1,116 @@
-ACDF guardian / Frida silent-drop experiment
-============================================
+ACDF Codex log protection
+=========================
 
-Purpose
--------
-Intercept writes to Codex .codex\logs_*.sqlite* files and report the avoided
-host write calls and requested bytes. state_*, goals_* and memories_* are never
-matched.
+Production path
+---------------
+The daemon-managed acdf-guardian.exe uses two separate mechanisms:
 
-Normal control path
--------------------
-1) Start acdf-daemon.exe.
-2) Enable the isolated worker:
-     acdf.exe guardian on
-3) Inspect coverage and counters:
-     acdf.exe guardian status
-4) Disable it:
-     acdf.exe guardian off
+1. A persistent SQLite BEFORE INSERT trigger on the highest numeric
+   logs_N.sqlite database:
 
-The GUI uses the same daemon IPC. acdf-guardian.exe discovers current and future
-native codex.exe processes, owns one Frida child per PID, and reports aggregate
-status to the daemon. Frida children are placed in a Windows kill-on-close Job
-Object, so force-ending the guardian also detaches every injected session.
+     CREATE TRIGGER acdf_drop_logs_before_insert
+     BEFORE INSERT ON logs
+     BEGIN
+       SELECT RAISE(IGNORE);
+     END;
 
-Legacy direct launcher
-----------------------
-run-silent-drop.ps1 now enables the daemon guardian by default. A direct
-single-PID session requires an explicit unsafe flag:
+   SQLite reports the INSERT as successful but retains no logs row. The
+   Guardian installs and re-verifies the exact trigger definition. It never
+   opens state_*.sqlite, goals, or memories databases.
 
-  pwsh -File tools\exp-write-hook\run-silent-drop.ps1 -UnsafeDirect
+2. observe_log_inserts.js, attached only after the trigger is verified. It
+   locates the Codex logs INSERT builder from the SQL literal and observes the
+   per-row estimated_bytes value. It also passively attaches to NT file APIs
+   to count accepted write/flush requests and mapped views for recognized log
+   handles. It does not replace WriteFile, NtWriteFile, flush APIs,
+   sqlite3_step, or any argument/return value. A changed or ambiguous Codex
+   binary is rejected instead of guessed.
 
-Do not leave that mode running when another Codex process starts. It was the
-cause of a reproduced SQLite 522 (SQLITE_IOERR_SHORT_READ) startup failure: one
-process updated shared WAL/SHM state while its corresponding writes were being
-dropped. Stopping the stale Frida session and hooked writer restored consistency;
-PRAGMA quick_check then returned ok.
+Enable and inspect it with:
+
+  acdf.exe guardian on
+  acdf.exe guardian status
+
+Logical counters stay in RAM and are checkpointed every 10 minutes and on a
+normal Guardian exit to:
+
+  %LOCALAPPDATA%\ACDF\guardian-stats.json
 
 Counter meanings
 ----------------
-tracked       Matching file handles currently tracked across active sessions.
-creates       Unique matching handle discoveries (CreateFile/NtCreateFile and
-              handles seeded during late attachment). The daemon persists the
-              cumulative value as matched_handles.
-drops         WriteFile/WriteFileEx/NtWriteFile calls returned as successful
-              without forwarding the data to the matching file.
-dropMB        Sum of requested bytes in those dropped calls.
-realWrites    Pass-through WriteFile calls observed on untracked handles in the
-              hooked process. It is not a count of all system disk writes.
-flushDrops    FlushFileBuffers/NtFlushBuffersFile calls suppressed for matching
-              handles.
+observed_log_entries  Codex log entries observed across all attached processes
+                      while the verified trigger was active.
+observed_log_bytes    Sum of their logical estimated_bytes values across those
+                      attached processes.
+observed_log_handle_discoveries
+                      Cumulative recognized logs_N.sqlite/-wal/-shm handles.
+observed_log_write_calls
+                      Successful/accepted NtWriteFile or NtWriteFileGather
+                      returns for recognized log handles.
+observed_log_write_bytes
+                      Requested bytes in those observed NT write calls.
+observed_log_flush_calls
+                      Successful NtFlushBuffersFile returns for log handles.
+observed_log_mapped_views
+                      Successful NtMapViewOfSection returns for log-backed
+                      sections; a mapping is not itself proof of a dirty page.
+trigger_installs      Number of times ACDF installed the expected trigger.
+checkpoint_writes     Number of periodic/final statistics file writes.
 
-These are intercepted Windows host API calls and byte requests. They are not
-physical SSD writes, NAND program operations, erase cycles, or an SSD lifetime
-estimate. Filesystem caching, write combining and the SSD controller make that
-conversion impossible from this hook.
+These values prove that Codex reached its log INSERT construction path while
+the drop trigger was verified. They are not physical disk writes, SSD NAND
+writes, erase cycles, or a drive lifetime estimate. SQLite and WAL files can
+retain previously allocated space, so file size alone is not proof either.
 
-Measuring file growth
----------------------
-  pwsh -File tools\exp-write-hook\measure-logs.ps1 -Watch
+Kernel-file verification
+------------------------
+For a bounded file-system-level check, run from an Administrator PowerShell:
 
-The total can still change while coverage is incomplete, during guardian attach
-or detach, because an untracked API/path is used, or because another Codex PID is
-not yet attached. Treat flat growth plus rising drops as evidence that the hook
-is active, not as proof of physical NAND writes avoided.
+  acdf-etw-verify.exe --seconds 30
+  acdf-etw-verify.exe --seconds 30 --pid 1234
 
-SQLite risk
------------
-Silent-drop deliberately violates SQLite durability semantics by reporting a
-successful write without storing the bytes. Log data may be disposable, but a
-new or concurrent Codex process can still fail to open the shared log database.
-If that happens:
+The verifier listens to Microsoft-Windows-Kernel-File and correlates
+FileKey/FileObject values with logs_N.sqlite, -wal, and -shm. It also duplicates
+already-open Codex handles read-only to seed FileObject mappings, so an existing
+Codex normally does not need a restart. The final targetWrites and
+targetWriteBytes values are kernel file-system write events/requested bytes,
+not physical media writes or erase cycles. A zero is conclusive only for the
+bounded observation window and only when the report shows both live provider
+Write events and target mapping coverage.
 
-  acdf.exe guardian off
+Stopping the Guardian stops automatic verification and the observer. It does
+not delete an already installed persistent trigger.
 
-Then close the previously hooked Codex process and run:
+Historical unsafe experiment
+----------------------------
+drop_logs_writes.js and run-silent-drop.ps1 are retained only to document the
+old fake-success host-write experiment. The daemon, GUI, and Guardian never
+load that script. A real 4/4 attachment test proved that fake WriteFile success
+can violate SQLite file-pointer/WAL semantics and overwrite database page 1.
 
-  codex doctor --summary --no-color
+The old line:
 
-Only logs_*.sqlite* are in scope. Never delete state_*.sqlite as part of this
-experiment.
+  [acdf-drop] STATS tracked=4 creates=16 drops=456 dropMB=0.89 realWrites=41567 flushDrops=5
+
+meant:
+
+tracked       Matching log file handles currently tracked in that process.
+creates       Cumulative matching handle discoveries.
+drops         Host write calls falsely returned as successful without data.
+dropMB        Sum of requested bytes in those false-success calls.
+realWrites    Pass-through WriteFile calls seen on untracked handles; not all
+              machine or Codex disk writes.
+flushDrops    Flush calls falsely reported as successful for matching handles.
+
+Those are historical API-call counters, not rows, physical writes, or erase
+cycles. They remain in guardian-stats.json only as legacy fields so old totals
+are not silently relabelled as the new safe measurements.
+
+If the destructive experiment is ever run, use only a disposable Codex home
+and an exact PID:
+
+  pwsh -File tools\exp-write-hook\run-silent-drop.ps1 \
+    -UnsafeDirect -PidOverride 1234
+
+Never run it against data that matters, and never delete state_*.sqlite as part
+of cleanup.

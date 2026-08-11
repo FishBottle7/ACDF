@@ -4,14 +4,16 @@
 
 use anyhow::{Context, Result};
 use disk_watch_core::{
-    codex_has_logs_reparse, codex_is_logs_ram_mode, codex_process_running, AlertKind, AlertState,
-    Config, EtwDiskDelta, EtwDiskProbe, ProcessIo, RankStore, Request, Response, Sampler,
-    StatusSnapshot, TopProc, Whitelist, IPC_ADDR, MUTEX_NAME,
+    codex_has_logs_reparse, codex_is_logs_ram_mode, codex_process_running, read_ipc_line,
+    AlertKind, AlertState, Config, EtwDiskDelta, EtwDiskProbe, EtwProcessBytes, ProcessIo,
+    RankStore, Request, Response, Sampler, StatusSnapshot, TopProc, Whitelist, IPC_ADDR,
+    MUTEX_NAME,
 };
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,10 +33,65 @@ struct Shared {
     rank: RankStore,
 }
 
-const IPC_MAX_LINE: usize = 64 * 1024;
 const IPC_MAX_INFLIGHT: usize = 32;
 const LIVE_PROCESS_LIMIT: usize = 5;
 const RANK_PROCESS_LIMIT: usize = 40;
+const ETW_STALL_DISK_BPS: f64 = 1024.0 * 1024.0;
+const ETW_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+const ETW_INITIAL_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const ETW_MAX_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+fn install_panic_log() {
+    let path = disk_watch_core::data_dir().join("panic.log");
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        append_log(&path, "panic", &info.to_string());
+        previous(info);
+    }));
+}
+
+fn panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn start_etw_async() -> Receiver<Result<EtwDiskProbe, String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(EtwDiskProbe::start))
+            .map_err(|payload| format!("ETW startup panic: {}", panic_payload(payload)))
+            .and_then(|result| result);
+        let _ = tx.send(result);
+    });
+    rx
+}
+
+fn create_sampler_with_retry(log_path: &std::path::Path) -> Result<Sampler> {
+    let mut last_error = None;
+    for attempt in 1..=10 {
+        match Sampler::new() {
+            Ok(sampler) => return Ok(sampler),
+            Err(error) => {
+                last_error = Some(error.to_string());
+                append_log(
+                    log_path,
+                    "sampler",
+                    &format!("initialization attempt {attempt}/10 failed: {error}"),
+                );
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+    anyhow::bail!(
+        "sampler initialization failed after login retry: {}",
+        last_error.unwrap_or_else(|| "unknown error".into())
+    )
+}
 
 fn append_log(path: &std::path::Path, level: &str, msg: &str) {
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(path));
@@ -74,35 +131,39 @@ fn scan_codex_logs(codex_home: &std::path::Path) -> Vec<String> {
     found
 }
 
-fn try_toast(title: &str, body: &str, whitelist: &[String], kill: &[(String, u32)]) {
+fn try_toast(title: &str, body: &str, whitelist: &[String]) {
     #[cfg(windows)]
-    toast::show(title, body, whitelist, kill);
+    toast::show(title, body, whitelist);
     #[cfg(not(windows))]
     {
-        let _ = (title, body, whitelist, kill);
+        let _ = (title, body, whitelist);
     }
 }
 
-fn etw_process_rates(
-    amounts: &[(String, u64)],
-    elapsed_sec: f64,
-    pdh_processes: &[ProcessIo],
-    write: bool,
-) -> Vec<ProcessIo> {
+fn alert_toast_body(
+    lead: &str,
+    duration_sec: u32,
+    physical_w_mb: f64,
+    physical_r_mb: f64,
+    app_scoped: bool,
+) -> String {
+    if app_scoped {
+        format!("{lead}\n持续 {duration_sec}s")
+    } else {
+        format!("{lead} · 持续 {duration_sec}s\n物理盘 {physical_w_mb:.1}/{physical_r_mb:.1} MB/s")
+    }
+}
+
+fn etw_process_rates(amounts: &[EtwProcessBytes], elapsed_sec: f64, write: bool) -> Vec<ProcessIo> {
     let elapsed_sec = elapsed_sec.max(0.001);
     amounts
         .iter()
-        .filter(|(name, bytes)| !name.is_empty() && *bytes > 0)
-        .map(|(name, bytes)| {
-            let bps = *bytes as f64 / elapsed_sec;
-            let pid = pdh_processes
-                .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(name))
-                .map(|p| p.pid)
-                .unwrap_or(0);
+        .filter(|process| !process.name.is_empty() && process.bytes > 0)
+        .map(|process| {
+            let bps = process.bytes as f64 / elapsed_sec;
             ProcessIo {
-                name: name.clone(),
-                pid,
+                name: process.name.clone(),
+                pid: process.pid,
                 write_bps: if write { bps } else { 0.0 },
                 read_bps: if write { 0.0 } else { bps },
             }
@@ -219,7 +280,9 @@ fn run_dismount_ram_disk() -> Result<String, String> {
     let script = find_ram_script().ok_or_else(|| {
         "找不到 codex-logs-ram.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string()
     })?;
-    let pwsh = which_pwsh();
+    let pwsh = which_pwsh().ok_or_else(|| {
+        "找不到受信任的 PowerShell（仅检查系统安装路径；不会使用 PATH）".to_string()
+    })?;
     let mut cmd = std::process::Command::new(&pwsh);
     cmd.arg("-NoProfile")
         .arg("-ExecutionPolicy")
@@ -344,7 +407,9 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
     let script = find_deploy_script().ok_or_else(|| {
         "找不到 deploy-codex-protect.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string()
     })?;
-    let pwsh = which_pwsh();
+    let pwsh = which_pwsh().ok_or_else(|| {
+        "找不到受信任的 PowerShell（仅检查系统安装路径；不会使用 PATH）".to_string()
+    })?;
     let mut cmd = std::process::Command::new(&pwsh);
     cmd.arg("-NoProfile")
         .arg("-ExecutionPolicy")
@@ -427,16 +492,42 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
     }
 }
 
-fn which_pwsh() -> String {
-    for c in [
-        r"C:\Program Files\PowerShell\7\pwsh.exe",
-        r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
-    ] {
-        if std::path::Path::new(c).is_file() {
-            return c.to_string();
+fn which_pwsh() -> Option<PathBuf> {
+    // The daemon may run as a Highest scheduled task.  Never resolve a
+    // command from PATH in that context: a user-writable directory can carry
+    // a same-named executable and turn an otherwise bounded action into code
+    // execution.  Keep the portable fallback only for non-Windows developer
+    // builds, where this daemon is not a privileged scheduled task.
+    let mut candidates = vec![
+        PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe"),
+        PathBuf::from(r"C:\Program Files\PowerShell\7-preview\pwsh.exe"),
+        PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+    ];
+    for variable in ["ProgramFiles", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(variable) {
+            let root = PathBuf::from(root);
+            candidates.push(root.join(r"PowerShell\7\pwsh.exe"));
+            candidates.push(root.join(r"PowerShell\7-preview\pwsh.exe"));
         }
     }
-    "pwsh.exe".into()
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        candidates.push(
+            PathBuf::from(windir)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        );
+    }
+    #[cfg(not(windows))]
+    candidates.push(PathBuf::from("pwsh"));
+    candidates.into_iter().find(|path| {
+        #[cfg(not(windows))]
+        if path == std::path::Path::new("pwsh") {
+            return true;
+        }
+        path.is_file()
+    })
 }
 
 /// Detect OSFMount / ImDisk and whether R: (default ACDF RAM letter) exists.
@@ -474,6 +565,19 @@ fn which_in_path(name: &str) -> bool {
     false
 }
 
+fn validate_runtime_paths(
+    current: &Config,
+    candidate: &Config,
+) -> std::result::Result<(), &'static str> {
+    if candidate.data_dir != current.data_dir {
+        return Err("data_dir cannot be changed over IPC; edit config and restart");
+    }
+    if candidate.codex_home != current.codex_home {
+        return Err("codex_home cannot be changed over IPC; edit config and restart");
+    }
+    Ok(())
+}
+
 fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
     let mut g = match shared.lock() {
         Ok(g) => g,
@@ -486,10 +590,10 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             g.status.uptime_sec = g.started.elapsed().as_secs();
             g.status.persist_stats = g.cfg.persist_stats;
             g.status.codex_notify = g.cfg.codex_notify;
+            g.status.silent_mode = g.cfg.silent_mode;
             g.status.app_write_bytes_threshold = g.cfg.app_write_bytes_threshold;
             g.status.app_read_bytes_threshold = g.cfg.app_read_bytes_threshold;
-            g.status.codex_logs_ram = g.cfg.codex_logs_ram
-                || codex_is_logs_ram_mode(&g.cfg.codex_home)
+            g.status.codex_logs_ram = codex_is_logs_ram_mode(&g.cfg.codex_home)
                 || codex_has_logs_reparse(&g.cfg.codex_home);
             let (tool, drive) = detect_ram_tool();
             g.status.ram_tool = tool;
@@ -511,6 +615,13 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             if config.data_dir.as_os_str().is_empty() {
                 config.data_dir = g.cfg.data_dir.clone();
             }
+            // These paths are process-wide trust boundaries.  They are not
+            // user-facing runtime settings, and allowing an unauthenticated
+            // loopback client to redirect them would let a high-integrity
+            // daemon write or modify arbitrary files.
+            if let Err(error) = validate_runtime_paths(&g.cfg, &config) {
+                return Response::err(error);
+            }
             // Clamp sample period
             config.sample_interval_ms = config.sample_interval_ms.clamp(200, 10_000);
             let etw_changed = config.etw_disk != g.cfg.etw_disk;
@@ -519,7 +630,9 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
                     g.cfg = config;
                     g.status.persist_stats = g.cfg.persist_stats;
                     g.status.codex_notify = g.cfg.codex_notify;
-                    g.status.codex_logs_ram = g.cfg.codex_logs_ram;
+                    g.status.silent_mode = g.cfg.silent_mode;
+                    g.status.codex_logs_ram = codex_is_logs_ram_mode(&g.cfg.codex_home)
+                        || codex_has_logs_reparse(&g.cfg.codex_home);
                     g.status.etw_disk = g.cfg.etw_disk;
                     g.status.guardian.enabled = g.cfg.codex_hook_enabled;
                     let extra = if etw_changed {
@@ -581,22 +694,22 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             }
         }
         Request::ReloadConfig => match Config::load() {
-            Ok(c) => {
-                g.cfg = c;
-                g.status.guardian.enabled = g.cfg.codex_hook_enabled;
-                Response::ok_msg("config reloaded")
-            }
+            Ok(c) => match validate_runtime_paths(&g.cfg, &c) {
+                Ok(()) => {
+                    g.cfg = c;
+                    g.status.guardian.enabled = g.cfg.codex_hook_enabled;
+                    Response::ok_msg("config reloaded")
+                }
+                Err(error) => Response::err(error),
+            },
             Err(e) => Response::err(e.to_string()),
         },
         Request::SetGuardian { enabled } => {
             g.cfg.codex_hook_enabled = enabled;
             g.status.guardian.enabled = enabled;
             match g.cfg.save() {
-                Ok(()) => Response::ok_msg(if enabled {
-                    "ACDF guardian enabled"
-                } else {
-                    "ACDF guardian disabled"
-                }),
+                Ok(()) if enabled => Response::ok_msg("ACDF guardian enabled"),
+                Ok(()) => Response::ok_msg("ACDF guardian disabled"),
                 Err(e) => Response::err(e.to_string()),
             }
         }
@@ -609,28 +722,31 @@ fn client_session(
     gate: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use std::sync::atomic::Ordering;
-    gate.fetch_add(1, Ordering::SeqCst);
     let _guard = scopeguard_lite(|| {
-        gate.fetch_sub(1, Ordering::SeqCst);
+        gate.fetch_sub(1, Ordering::AcqRel);
     });
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(reader_stream);
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return;
-    }
-    if line.len() > IPC_MAX_LINE {
-        let mut stream = stream;
-        let _ = writeln!(
-            stream,
-            "{}",
-            serde_json::to_string(&Response::err("line too long")).unwrap_or_default()
-        );
-        return;
-    }
+    let line = match read_ipc_line(&mut reader) {
+        Ok(Some(line)) => line,
+        Ok(None) => return,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            let mut stream = stream;
+            let _ = writeln!(
+                stream,
+                "{}",
+                serde_json::to_string(&Response::err("line too long")).unwrap_or_default()
+            );
+            return;
+        }
+        Err(_) => return,
+    };
     let resp = match serde_json::from_str::<Request>(line.trim()) {
         Ok(req) => handle_request(&shared, req),
         Err(e) => Response::err(format!("bad json: {e}")),
@@ -659,20 +775,43 @@ fn spawn_ipc(shared: Arc<Mutex<Shared>>) -> Result<()> {
     let gate = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let inflight = gate.load(std::sync::atomic::Ordering::SeqCst);
-            if inflight >= IPC_MAX_INFLIGHT {
-                // refuse quietly
+            if !try_reserve_ipc_slot(&gate) {
+                // Refuse before spawning so the limit cannot be bypassed by a
+                // burst of accepts racing the worker increments.
                 continue;
             }
             let shared = Arc::clone(&shared);
-            let gate = Arc::clone(&gate);
-            thread::spawn(move || client_session(shared, stream, gate));
+            let worker_gate = Arc::clone(&gate);
+            if thread::Builder::new()
+                .name("acdf-ipc".into())
+                .spawn(move || client_session(shared, stream, worker_gate))
+                .is_err()
+            {
+                use std::sync::atomic::Ordering;
+                gate.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     });
     Ok(())
 }
 
+fn try_reserve_ipc_slot(gate: &std::sync::atomic::AtomicUsize) -> bool {
+    use std::sync::atomic::Ordering;
+    let mut current = gate.load(Ordering::Acquire);
+    loop {
+        if current >= IPC_MAX_INFLIGHT {
+            return false;
+        }
+        match gate.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return true,
+            Err(next) => current = next,
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    install_panic_log();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -688,7 +827,6 @@ fn main() -> Result<()> {
                 "高频写盘",
                 "8.5MB/s 持续 5s\npwsh=7.9 | edge=0.3",
                 &["pwsh".into()],
-                &[("pwsh".into(), 99999)], // fake pid for UI test only
             );
             info!("test toast sent (sender should be ACDF, not PowerShell)");
             // give WinRT a moment
@@ -704,37 +842,35 @@ fn main() -> Result<()> {
         anyhow::bail!("Windows only");
     }
 
-    let cfg = Config::load().unwrap_or_default();
+    let (cfg, config_load_error) = match Config::load() {
+        Ok(cfg) => (cfg, None),
+        Err(error) => (Config::default(), Some(error.to_string())),
+    };
     cfg.ensure_dirs()?;
     let log_path = cfg.log_path();
     let stats_path = cfg.stats_path();
-
+    if let Some(error) = config_load_error {
+        append_log(
+            &log_path,
+            "config",
+            &format!("load {} failed: {error}", Config::path().display()),
+        );
+    }
     append_log(
         &log_path,
         "main",
         &format!(
-            "ACDF daemon started persist={} codex_notify={} etw_disk={} ipc={}",
-            cfg.persist_stats, cfg.codex_notify, cfg.etw_disk, IPC_ADDR
+            "ACDF daemon started persist={} codex_notify={} etw_disk={} guardian={} ipc={}",
+            cfg.persist_stats, cfg.codex_notify, cfg.etw_disk, cfg.codex_hook_enabled, IPC_ADDR
         ),
     );
+    let etw_enabled = cfg.etw_disk;
 
-    // Experimental ETW DiskIO (opt-in). Fail soft → stay on PDH.
+    // Experimental ETW DiskIO (opt-in). Start it asynchronously after IPC is
+    // online so a slow/denied provider can never make the GUI look hung.
     let mut etw: Option<EtwDiskProbe> = None;
-    let mut etw_start_error: Option<String> = None;
-    if cfg.etw_disk {
-        match EtwDiskProbe::start() {
-            Ok(p) => {
-                info!("ETW disk probe started (experimental)");
-                append_log(&log_path, "etw", "DiskIO session started");
-                etw = Some(p);
-            }
-            Err(e) => {
-                warn!("ETW disk probe failed: {e}");
-                append_log(&log_path, "etw", &format!("start failed: {e}"));
-                etw_start_error = Some(e);
-            }
-        }
-    }
+    let mut etw_start_error: Option<String> =
+        etw_enabled.then(|| "ETW session starting".to_string());
 
     let rank = RankStore::load(&cfg.data_dir);
     let guardian_status = guardian::initial_status(cfg.codex_hook_enabled);
@@ -744,8 +880,9 @@ fn main() -> Result<()> {
             running: true,
             persist_stats: cfg.persist_stats,
             codex_notify: cfg.codex_notify,
+            silent_mode: cfg.silent_mode,
             etw_disk: cfg.etw_disk,
-            etw_active: etw.as_ref().map(|e| e.is_alive()).unwrap_or(false),
+            etw_active: false,
             etw_error: etw
                 .as_ref()
                 .and_then(|e| e.error())
@@ -762,12 +899,17 @@ fn main() -> Result<()> {
     spawn_ipc(Arc::clone(&shared))?;
     guardian::spawn_manager(Arc::clone(&shared), log_path.clone());
 
-    let mut sampler = Sampler::new().context("sampler")?;
+    let mut etw_start_rx = etw_enabled.then(start_etw_async);
+    let mut sampler = create_sampler_with_retry(&log_path).context("sampler")?;
     let mut alerts = AlertState::new();
     let mut last_wl = Instant::now();
     let mut last_codex = Instant::now();
     let mut last_codex_names: Vec<String> = Vec::new();
     let mut last_sample_tick = Instant::now();
+    let mut etw_last_events = etw.as_ref().map(|probe| probe.events_total()).unwrap_or(0);
+    let mut etw_last_progress = Instant::now();
+    let mut etw_last_restart = Instant::now() - ETW_INITIAL_RETRY_INTERVAL;
+    let mut etw_retry_interval = ETW_INITIAL_RETRY_INTERVAL;
 
     info!("sampling loop");
     loop {
@@ -805,6 +947,95 @@ fn main() -> Result<()> {
             Ok((snap, pdh_w, pdh_r)) => {
                 let elapsed_sec = last_sample_tick.elapsed().as_secs_f64().clamp(0.2, 3.0);
                 last_sample_tick = Instant::now();
+
+                let startup_result = if let Some(rx) = etw_start_rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(TryRecvError::Empty) => None,
+                        Err(TryRecvError::Disconnected) => {
+                            Some(Err("ETW startup worker disconnected".into()))
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(result) = startup_result {
+                    etw_start_rx = None;
+                    match result {
+                        Ok(probe) => {
+                            info!("ETW disk probe started (experimental)");
+                            append_log(&log_path, "etw", "DiskIO session started");
+                            etw_last_events = probe.events_total();
+                            etw_last_progress = Instant::now();
+                            etw_start_error = None;
+                            etw_retry_interval = ETW_INITIAL_RETRY_INTERVAL;
+                            etw = Some(probe);
+                        }
+                        Err(error) => {
+                            warn!("ETW disk probe start failed: {error}");
+                            append_log(&log_path, "etw", &format!("start failed: {error}"));
+                            etw_start_error = Some(error);
+                            etw_last_restart = Instant::now();
+                            etw_retry_interval =
+                                (etw_retry_interval * 2).min(ETW_MAX_RETRY_INTERVAL);
+                        }
+                    }
+                }
+
+                let disk_busy = snap.write_bps + snap.read_bps >= ETW_STALL_DISK_BPS;
+                let current_etw_events =
+                    etw.as_ref().map(|probe| probe.events_total()).unwrap_or(0);
+                if current_etw_events > etw_last_events {
+                    etw_last_events = current_etw_events;
+                    etw_last_progress = Instant::now();
+                } else if !disk_busy {
+                    etw_last_progress = Instant::now();
+                }
+
+                if !cfg_snap.etw_disk {
+                    // Dropping the receiver lets a late startup worker drop its
+                    // probe cleanly instead of resurrecting ETW after disable.
+                    etw_start_rx = None;
+                    if etw.is_some() {
+                        append_log(&log_path, "etw", "DiskIO session stopped by configuration");
+                        drop(etw.take());
+                    }
+                    etw_start_error = None;
+                    etw_retry_interval = ETW_INITIAL_RETRY_INTERVAL;
+                    etw_last_restart = Instant::now() - ETW_INITIAL_RETRY_INTERVAL;
+                } else {
+                    let etw_stalled = etw.as_ref().map(|probe| probe.is_alive()).unwrap_or(false)
+                        && disk_busy
+                        && etw_last_progress.elapsed() >= ETW_STALL_TIMEOUT;
+                    let etw_dead = etw.as_ref().map(|probe| !probe.is_alive()).unwrap_or(false);
+                    if etw_stalled || etw_dead {
+                        let reason = if etw_stalled {
+                            format!(
+                                "no events for {}s while physical disk was active",
+                                ETW_STALL_TIMEOUT.as_secs()
+                            )
+                        } else {
+                            etw.as_ref()
+                                .and_then(|probe| probe.error())
+                                .unwrap_or_else(|| "event consumer stopped".into())
+                        };
+                        warn!("ETW disk probe unavailable: {reason}");
+                        append_log(&log_path, "etw", &format!("unavailable: {reason}"));
+                        drop(etw.take());
+                        etw_start_error = Some(reason);
+                        etw_last_restart = Instant::now();
+                    }
+                    if etw.is_none()
+                        && etw_start_rx.is_none()
+                        && etw_last_restart.elapsed() >= etw_retry_interval
+                    {
+                        append_log(&log_path, "etw", "starting asynchronous DiskIO session");
+                        etw_start_error = Some("ETW session starting".into());
+                        etw_start_rx = Some(start_etw_async());
+                        etw_last_restart = Instant::now();
+                    }
+                }
+
                 let etw_delta: Option<EtwDiskDelta> = etw
                     .as_ref()
                     .filter(|probe| probe.is_alive())
@@ -812,8 +1043,8 @@ fn main() -> Result<()> {
                 let process_io_exact = etw_delta.is_some();
                 let (alert_w, alert_r) = if let Some(delta) = etw_delta.as_ref() {
                     (
-                        etw_process_rates(&delta.writers, elapsed_sec, &pdh_w, true),
-                        etw_process_rates(&delta.readers, elapsed_sec, &pdh_r, false),
+                        etw_process_rates(&delta.writers, elapsed_sec, true),
+                        etw_process_rates(&delta.readers, elapsed_sec, false),
                     )
                 } else {
                     (
@@ -957,9 +1188,12 @@ fn main() -> Result<()> {
                     let physical_r_mb = o.avg_read_bps / (1024.0 * 1024.0);
                     let process_source = if o.culprit.is_some() {
                         "etw"
+                    } else if process_io_exact {
+                        "etw-observed"
                     } else {
                         "pdh-suspect"
                     };
+                    let alert_scope = if o.culprit.is_some() { "app" } else { "disk" };
                     let lead = if let Some((name, pid)) = o.culprit.as_ref() {
                         let culprit_mb = o
                             .tops
@@ -979,11 +1213,13 @@ fn main() -> Result<()> {
                         }
                     } else if top_s.is_empty() {
                         "未找到可信进程来源".into()
+                    } else if process_io_exact {
+                        format!("ETW观察来源: {top_s}")
                     } else {
                         format!("疑似来源: {top_s}")
                     };
                     let msg = format!(
-                        "{kind} source={process_source} {lead} physical_w={physical_w_mb:.1}MB/s physical_r={physical_r_mb:.1}MB/s iops={:.0} dur={}s",
+                        "{kind} scope={alert_scope} source={process_source} {lead} physical_w={physical_w_mb:.1}MB/s physical_r={physical_r_mb:.1}MB/s iops={:.0} dur={}s",
                         o.avg_write_iops, o.duration_sec
                     );
                     append_log(&log_path, "ALERT", &msg);
@@ -996,17 +1232,19 @@ fn main() -> Result<()> {
                         }
                     }
                     let title = match (o.kind, o.culprit.is_some()) {
-                        (AlertKind::Write, true) => "ETW确认单应用写盘",
-                        (AlertKind::Read, true) => "ETW确认单应用读盘",
+                        (AlertKind::Write, true) => "单应用高频写盘",
+                        (AlertKind::Read, true) => "单应用扫盘",
                         (AlertKind::Write, false) => "物理盘高频写入",
                         (AlertKind::Read, false) => "物理盘高频读取",
                     };
-                    let body = format!(
-                        "{lead} · 持续 {}s\n物理盘 {:.1}/{:.1} MB/s",
-                        o.duration_sec, physical_w_mb, physical_r_mb
-                    );
                     let exact_process = o.culprit.is_some();
-                    let self_pid = std::process::id();
+                    let body = alert_toast_body(
+                        &lead,
+                        o.duration_sec,
+                        physical_w_mb,
+                        physical_r_mb,
+                        exact_process,
+                    );
                     let offenders: Vec<_> = o
                         .tops
                         .iter()
@@ -1017,23 +1255,16 @@ fn main() -> Result<()> {
                     } else {
                         Vec::new()
                     };
-                    let kill_btns: Vec<(String, u32)> = if exact_process {
-                        offenders
-                            .iter()
-                            .filter(|p| p.pid > 0 && p.pid != self_pid)
-                            .take(1)
-                            .map(|p| (p.name.clone(), p.pid))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    try_toast(title, &body, &wl_btns, &kill_btns);
+                    if !cfg_snap.silent_mode {
+                        try_toast(title, &body, &wl_btns);
+                    }
                     info!(%kind, source = process_source, %lead, "disk alert");
 
                     if cfg_snap.persist_stats {
                         let rec = serde_json::json!({
                             "ts": chrono::Utc::now().to_rfc3339(),
                             "kind": kind,
+                            "scope": alert_scope,
                             "wbps": o.avg_write_bps,
                             "rbps": o.avg_read_bps,
                             "wiops": o.avg_write_iops,
@@ -1060,7 +1291,7 @@ fn main() -> Result<()> {
 
         {
             let g = shared.lock().unwrap();
-            let notify = g.cfg.codex_notify;
+            let notify = g.cfg.codex_notify && !g.cfg.silent_mode;
             let period = g.cfg.codex_scan_period_sec as u64;
             let home = g.cfg.codex_home.clone();
             drop(g);
@@ -1072,7 +1303,7 @@ fn main() -> Result<()> {
                     last_codex_names = found.clone();
                     let msg = format!("检测到 logs: {}（仅提示，不屏蔽）", found.join(", "));
                     append_log(&log_path, "codex", &msg);
-                    try_toast("codex 写盘文件", &msg, &[], &[]);
+                    try_toast("codex 写盘文件", &msg, &[]);
                 }
                 if found.is_empty() {
                     last_codex_names.clear();
@@ -1081,5 +1312,60 @@ fn main() -> Result<()> {
         }
 
         thread::sleep(sample_interval);
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn ipc_line_reader_accepts_a_bounded_request() {
+        let mut input = Cursor::new(b"{\"cmd\":\"Ping\"}\n".to_vec());
+        let line = read_ipc_line(&mut input).unwrap().unwrap();
+        assert!(line.ends_with('\n'));
+    }
+
+    #[test]
+    fn ipc_line_reader_rejects_oversized_input_without_newline() {
+        let mut input = Cursor::new(vec![b'x'; disk_watch_core::IPC_MAX_LINE + 1]);
+        let error = read_ipc_line(&mut input).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn ipc_slot_reservation_never_exceeds_limit() {
+        let gate = AtomicUsize::new(IPC_MAX_INFLIGHT - 1);
+        assert!(try_reserve_ipc_slot(&gate));
+        assert!(!try_reserve_ipc_slot(&gate));
+        assert_eq!(gate.load(Ordering::Acquire), IPC_MAX_INFLIGHT);
+    }
+
+    #[test]
+    fn app_alert_toast_omits_aggregate_disk_rates() {
+        let body = alert_toast_body(
+            "ETW确认 indexer(43)=42.0MB/s（持续期均值）",
+            3,
+            1.0,
+            50.0,
+            true,
+        );
+        assert!(body.contains("indexer(43)=42.0MB/s"));
+        assert!(!body.contains("物理盘"));
+        assert!(!body.contains("50.0"));
+    }
+
+    #[test]
+    fn runtime_config_paths_cannot_be_redirected() {
+        let current = Config::default();
+        let mut candidate = current.clone();
+        candidate.data_dir = PathBuf::from(r"X:\ACDF-test-data");
+        assert!(validate_runtime_paths(&current, &candidate).is_err());
+
+        candidate = current.clone();
+        candidate.codex_home = PathBuf::from(r"X:\ACDF-test-home");
+        assert!(validate_runtime_paths(&current, &candidate).is_err());
     }
 }

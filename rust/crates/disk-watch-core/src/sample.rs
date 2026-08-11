@@ -109,11 +109,30 @@ mod windows_impl {
                     return Err(SamplerError::Counter(format!("PdhOpenQuery {st}")));
                 }
             }
-            let disk_write = add_counter(query, r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")?;
-            let disk_w_iops = add_counter(query, r"\PhysicalDisk(_Total)\Disk Writes/sec")?;
-            let disk_read = add_counter(query, r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")?;
-            let proc_write = add_counter(query, r"\Process(*)\IO Write Bytes/sec")?;
-            let proc_read = add_counter(query, r"\Process(*)\IO Read Bytes/sec")?;
+            let mut counters = Vec::with_capacity(5);
+            for path in [
+                r"\PhysicalDisk(_Total)\Disk Write Bytes/sec",
+                r"\PhysicalDisk(_Total)\Disk Writes/sec",
+                r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+                r"\Process(*)\IO Write Bytes/sec",
+                r"\Process(*)\IO Read Bytes/sec",
+            ] {
+                match add_counter(query, path) {
+                    Ok(counter) => counters.push(counter),
+                    Err(error) => {
+                        unsafe {
+                            for counter in counters {
+                                let _ = PdhRemoveCounter(counter);
+                            }
+                            let _ = PdhCloseQuery(query);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            let [disk_write, disk_w_iops, disk_read, proc_write, proc_read] = counters
+                .try_into()
+                .expect("the five PDH counters are registered above");
 
             let mut s = Self {
                 query,

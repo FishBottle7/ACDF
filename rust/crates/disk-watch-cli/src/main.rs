@@ -1,9 +1,9 @@
 //! ACDF CLI — talks to daemon over loopback IPC when possible.
 
 use anyhow::{Context, Result};
-use disk_watch_core::{Config, Request, Response, Whitelist, IPC_ADDR};
+use disk_watch_core::{read_ipc_line, Config, Request, Response, Whitelist, IPC_ADDR};
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -16,16 +16,18 @@ fn rpc(req: Request) -> Result<Response> {
     let line = serde_json::to_string(&req)?;
     writeln!(stream, "{line}")?;
     let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    reader.read_line(&mut resp_line)?;
+    let resp_line = read_ipc_line(&mut reader)?
+        .ok_or_else(|| anyhow::anyhow!("daemon closed IPC connection"))?;
     let resp: Response = serde_json::from_str(resp_line.trim())?;
     Ok(resp)
 }
 
-fn print_resp(r: &Response) {
+fn print_resp(r: &Response) -> Result<()> {
     if !r.ok {
-        eprintln!("error: {}", r.error.as_deref().unwrap_or("unknown"));
-        return;
+        anyhow::bail!(
+            "{}",
+            r.error.as_deref().unwrap_or("daemon rejected request")
+        );
     }
     if let Some(v) = &r.pong {
         println!("pong {v}");
@@ -52,19 +54,52 @@ fn print_resp(r: &Response) {
             s.alert_write_today, s.alert_read_today
         );
         println!(
-            "persist_stats: {}  codex_notify: {}",
-            s.persist_stats, s.codex_notify
+            "persist_stats: {}  codex_notify: {}  silent_mode: {}",
+            s.persist_stats, s.codex_notify, s.silent_mode
         );
         println!(
-            "guardian: enabled={} running={} covered={}/{} pid={} dropped_calls={} dropped_mib={:.2}",
+            "etw: configured={} active={} events={}",
+            s.etw_disk, s.etw_active, s.etw_events
+        );
+        if let Some(error) = &s.etw_error {
+            println!("etw_error: {error}");
+        }
+        println!(
+            "guardian: enabled={} running={} trigger={} observer={} covered={}/{} pid={}",
             s.guardian.enabled,
             s.guardian.running,
+            s.guardian.trigger_active,
+            s.guardian.observer_ready,
             s.guardian.attached_pids.len(),
             s.guardian.codex_pids.len(),
             s.guardian.worker_pid,
-            s.guardian.dropped_write_calls,
-            s.guardian.dropped_bytes as f64 / (1024.0 * 1024.0),
         );
+        println!(
+            "guardian_stats: observed_entries={} logical_mib={:.2} trigger_installs={} checkpoints={}",
+            s.guardian.observed_log_entries,
+            s.guardian.observed_log_bytes as f64 / (1024.0 * 1024.0),
+            s.guardian.trigger_installs,
+            s.guardian.checkpoint_writes,
+        );
+        println!(
+            "guardian_log_io: tracked_handles={} discoveries={} nt_write_calls={} submitted_mib={:.3} flush_calls={} mapped_views={}",
+            s.guardian.tracked_log_handles,
+            s.guardian.observed_log_handle_discoveries,
+            s.guardian.observed_log_write_calls,
+            s.guardian.observed_log_write_bytes as f64 / (1024.0 * 1024.0),
+            s.guardian.observed_log_flush_calls,
+            s.guardian.observed_log_mapped_views,
+        );
+        if let Some(path) = &s.guardian.protected_database {
+            println!("guardian_database: {path}");
+        }
+        if s.guardian.dropped_write_calls > 0 {
+            println!(
+                "guardian_legacy_unsafe: calls={} mib={:.2}",
+                s.guardian.dropped_write_calls,
+                s.guardian.dropped_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
         if let Some(error) = &s.guardian.last_error {
             println!("guardian_error: {error}");
         }
@@ -79,6 +114,7 @@ fn print_resp(r: &Response) {
             }
         }
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -96,20 +132,22 @@ fn run() -> Result<()> {
     let cmd = args.next().unwrap_or_else(|| "help".into());
     match cmd.as_str() {
         "ping" => {
-            print_resp(&rpc(Request::Ping)?);
+            print_resp(&rpc(Request::Ping)?)?;
         }
         "status" => {
             match rpc(Request::Status) {
-                Ok(r) => print_resp(&r),
+                Ok(r) => print_resp(&r)?,
                 Err(e) => {
                     // offline fallback: local config only
-                    eprintln!("daemon offline ({e:#}); local config:");
+                    eprintln!("daemon offline; local config:");
                     let cfg = Config::load().unwrap_or_default();
                     println!("data_dir: {}", cfg.data_dir.display());
                     println!("persist_stats: {}", cfg.persist_stats);
                     println!("codex_notify: {}", cfg.codex_notify);
+                    println!("silent_mode: {}", cfg.silent_mode);
                     let wl = Whitelist::load(&cfg.whitelist_path());
                     println!("whitelist: {:?}", wl.list());
+                    return Err(e.context("daemon offline"));
                 }
             }
         }
@@ -118,7 +156,7 @@ fn run() -> Result<()> {
             match sub.as_str() {
                 "list" => {
                     if let Ok(r) = rpc(Request::WhitelistList) {
-                        print_resp(&r);
+                        print_resp(&r)?;
                     } else {
                         let cfg = Config::load().unwrap_or_default();
                         for n in Whitelist::load(&cfg.whitelist_path()).list() {
@@ -131,7 +169,7 @@ fn run() -> Result<()> {
                         .next()
                         .ok_or_else(|| anyhow::anyhow!("usage: disk-watch whitelist add NAME"))?;
                     match rpc(Request::WhitelistAdd { name: name.clone() }) {
-                        Ok(r) => print_resp(&r),
+                        Ok(r) => print_resp(&r)?,
                         Err(_) => {
                             let cfg = Config::load().unwrap_or_default();
                             cfg.ensure_dirs()?;
@@ -146,7 +184,7 @@ fn run() -> Result<()> {
                         anyhow::anyhow!("usage: disk-watch whitelist remove NAME")
                     })?;
                     match rpc(Request::WhitelistRemove { name: name.clone() }) {
-                        Ok(r) => print_resp(&r),
+                        Ok(r) => print_resp(&r)?,
                         Err(_) => {
                             let cfg = Config::load().unwrap_or_default();
                             let mut wl = Whitelist::load(&cfg.whitelist_path());
@@ -155,17 +193,29 @@ fn run() -> Result<()> {
                         }
                     }
                 }
-                "reload" => print_resp(&rpc(Request::ReloadWhitelist)?),
+                "reload" => print_resp(&rpc(Request::ReloadWhitelist)?)?,
                 _ => anyhow::bail!("whitelist list|add|remove|reload"),
             }
         }
-        "reload-config" => print_resp(&rpc(Request::ReloadConfig)?),
+        "reload-config" => print_resp(&rpc(Request::ReloadConfig)?)?,
         "guardian" => {
             let sub = args.next().unwrap_or_else(|| "status".into());
             match sub.as_str() {
-                "on" => print_resp(&rpc(Request::SetGuardian { enabled: true })?),
-                "off" => print_resp(&rpc(Request::SetGuardian { enabled: false })?),
-                "status" => print_resp(&rpc(Request::Status)?),
+                "on" => {
+                    let response = rpc(Request::SetGuardian { enabled: true })?;
+                    if !response.ok {
+                        anyhow::bail!(
+                            "{}",
+                            response
+                                .error
+                                .as_deref()
+                                .unwrap_or("guardian enable rejected")
+                        );
+                    }
+                    print_resp(&response)?;
+                }
+                "off" => print_resp(&rpc(Request::SetGuardian { enabled: false })?)?,
+                "status" => print_resp(&rpc(Request::Status)?)?,
                 _ => anyhow::bail!("guardian on|off|status"),
             }
         }

@@ -51,11 +51,11 @@ pub struct AlertState {
     last_read_alert: Option<DateTime<Utc>>,
     write_window: Vec<DiskSnapshot>,
     read_window: Vec<DiskSnapshot>,
-    // Per-app state (by process name)
-    proc_write: HashMap<String, ProcTrack>,
-    proc_read: HashMap<String, ProcTrack>,
-    last_proc_write_alert: Option<(String, DateTime<Utc>)>,
-    last_proc_read_alert: Option<(String, DateTime<Utc>)>,
+    // ETW process identity must include PID; Edge/WebView commonly have many instances.
+    proc_write: HashMap<(String, u32), ProcTrack>,
+    proc_read: HashMap<(String, u32), ProcTrack>,
+    last_proc_write_alert: Option<((String, u32), DateTime<Utc>)>,
+    last_proc_read_alert: Option<((String, u32), DateTime<Utc>)>,
 }
 
 impl AlertState {
@@ -96,16 +96,17 @@ impl AlertState {
         // contains cached/network/device activity and is only a suspect list.
         if process_io_exact {
             let aw_thr = cfg.app_write_bytes_threshold as f64;
-            let mut seen_w: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut seen_w = std::collections::HashSet::new();
             for p in tops_write {
-                if wl.contains(&p.name) {
+                if p.pid <= 4 || wl.contains(&p.name) {
                     continue;
                 }
-                seen_w.insert(p.name.as_str());
+                let key = (p.name.clone(), p.pid);
+                seen_w.insert(key.clone());
                 let hot = p.write_bps > aw_thr;
                 let t = self
                     .proc_write
-                    .entry(p.name.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| ProcTrack::new(w_win));
                 // push current rate into window (cap length)
                 t.rate_window.push_back(p.write_bps);
@@ -125,13 +126,13 @@ impl AlertState {
                         let cooled = self
                             .last_proc_write_alert
                             .as_ref()
-                            .map(|(n, t)| {
-                                *n != p.name || (now - *t).num_seconds() as u32 > cfg.cooldown_sec
+                            .map(|(last_key, t)| {
+                                last_key != &key || cooldown_elapsed(now, *t, cfg.cooldown_sec)
                             })
                             .unwrap_or(true);
                         if cooled {
                             let avg_w = mean(t.rate_window.iter().copied());
-                            self.last_proc_write_alert = Some((p.name.clone(), now));
+                            self.last_proc_write_alert = Some((key, now));
                             t.first_hot = None; // require re-hold after alert
                             let dur = ((held_ms + 500) / 1000).max(1) as u32;
                             out.push(TickOutcome {
@@ -155,22 +156,23 @@ impl AlertState {
                     t.first_hot = None;
                 }
             }
-            self.proc_write.retain(|k, _| seen_w.contains(k.as_str()));
+            self.proc_write.retain(|key, _| seen_w.contains(key));
 
             let ar_thr = cfg.app_read_bytes_threshold as f64;
             let ar_ratio = cfg.app_read_write_ratio.max(0.0);
-            let mut seen_r: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut seen_r = std::collections::HashSet::new();
             for p in tops_read {
-                if wl.contains(&p.name) {
+                if p.pid <= 4 || wl.contains(&p.name) {
                     continue;
                 }
-                seen_r.insert(p.name.as_str());
+                let key = (p.name.clone(), p.pid);
+                seen_r.insert(key.clone());
                 // ratio = read / write; if write tiny, treat ratio as high
                 let ratio = p.read_bps / p.write_bps.max(1.0);
                 let hot = p.read_bps > ar_thr && ratio >= ar_ratio;
                 let t = self
                     .proc_read
-                    .entry(p.name.clone())
+                    .entry(key.clone())
                     .or_insert_with(|| ProcTrack::new(r_win));
                 t.rate_window.push_back(p.read_bps);
                 while t.rate_window.len() > r_win.max(2) {
@@ -188,13 +190,13 @@ impl AlertState {
                         let cooled = self
                             .last_proc_read_alert
                             .as_ref()
-                            .map(|(n, t)| {
-                                *n != p.name || (now - *t).num_seconds() as u32 > cfg.cooldown_sec
+                            .map(|(last_key, t)| {
+                                last_key != &key || cooldown_elapsed(now, *t, cfg.cooldown_sec)
                             })
                             .unwrap_or(true);
                         if cooled {
                             let avg_r = mean(t.rate_window.iter().copied());
-                            self.last_proc_read_alert = Some((p.name.clone(), now));
+                            self.last_proc_read_alert = Some((key, now));
                             t.first_hot = None;
                             let dur = ((held_ms + 500) / 1000).max(1) as u32;
                             out.push(TickOutcome {
@@ -218,7 +220,7 @@ impl AlertState {
                     t.first_hot = None;
                 }
             }
-            self.proc_read.retain(|k, _| seen_r.contains(k.as_str()));
+            self.proc_read.retain(|key, _| seen_r.contains(key));
         } else {
             self.proc_write.clear();
             self.proc_read.clear();
@@ -231,8 +233,14 @@ impl AlertState {
             .iter()
             .any(|o| o.kind == AlertKind::Read && o.culprit.is_some());
 
-        // Physical-disk aggregate is authoritative in every mode.
-        self.write_window.push(snap.clone());
+        // The aggregate write alarm is optional; ETW per-app alarms above are independent.
+        if cfg.full_disk_write_alert {
+            self.write_window.push(snap.clone());
+        } else {
+            self.write_window.clear();
+            self.first_write = None;
+            self.last_write_alert = None;
+        }
         while self.write_window.len() > w_win {
             self.write_window.remove(0);
         }
@@ -240,8 +248,8 @@ impl AlertState {
         let avg_i = mean(self.write_window.iter().map(|s| s.write_iops));
         let avg_r_for_w = mean(self.write_window.iter().map(|s| s.read_bps));
 
-        let write_hot =
-            avg_w > cfg.write_bytes_threshold as f64 || avg_i > cfg.write_iops_threshold;
+        let write_hot = cfg.full_disk_write_alert
+            && (avg_w > cfg.write_bytes_threshold as f64 || avg_i > cfg.write_iops_threshold);
         if write_hot {
             if self.first_write.is_none() {
                 self.first_write = Some(now);
@@ -252,7 +260,7 @@ impl AlertState {
                 .unwrap_or(0);
             let cooled = self
                 .last_write_alert
-                .map(|t| (now - t).num_seconds() as u32 > cfg.cooldown_sec)
+                .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                 .unwrap_or(true);
 
             if held_ms >= u64::from(w_sustain) * 1000 && cooled {
@@ -285,8 +293,15 @@ impl AlertState {
             self.first_write = None;
         }
 
-        // Full-disk read aggregate
-        self.read_window.push(snap.clone());
+        // Aggregate read alarms are optional. ETW per-app read alarms above
+        // remain active when this is disabled.
+        if cfg.full_disk_read_alert {
+            self.read_window.push(snap.clone());
+        } else {
+            self.read_window.clear();
+            self.first_read = None;
+            self.last_read_alert = None;
+        }
         while self.read_window.len() > r_win {
             self.read_window.remove(0);
         }
@@ -294,7 +309,9 @@ impl AlertState {
         let avg_w2 = mean(self.read_window.iter().map(|s| s.write_bps));
         let ratio = avg_r / avg_w2.max(1.0);
 
-        let read_hot = avg_r > cfg.read_bytes_threshold as f64 && ratio >= cfg.read_write_ratio;
+        let read_hot = cfg.full_disk_read_alert
+            && avg_r > cfg.read_bytes_threshold as f64
+            && ratio >= cfg.read_write_ratio;
         if read_hot {
             if self.first_read.is_none() {
                 self.first_read = Some(now);
@@ -305,7 +322,7 @@ impl AlertState {
                 .unwrap_or(0);
             let cooled = self
                 .last_read_alert
-                .map(|t| (now - t).num_seconds() as u32 > cfg.cooldown_sec)
+                .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                 .unwrap_or(true);
 
             if held_ms >= u64::from(r_sustain) * 1000 && cooled {
@@ -342,6 +359,10 @@ impl AlertState {
     }
 }
 
+fn cooldown_elapsed(now: DateTime<Utc>, last: DateTime<Utc>, cooldown_sec: u32) -> bool {
+    (now - last).num_seconds().max(0) as u64 > u64::from(cooldown_sec)
+}
+
 fn mean(iter: impl Iterator<Item = f64>) -> f64 {
     let v: Vec<f64> = iter.collect();
     if v.is_empty() {
@@ -370,6 +391,24 @@ mod tests {
             pid: 42,
             write_bps,
             read_bps: 0.0,
+        }
+    }
+
+    fn reader(read_bps: f64) -> ProcessIo {
+        ProcessIo {
+            name: "indexer".into(),
+            pid: 43,
+            write_bps: 0.0,
+            read_bps,
+        }
+    }
+
+    fn read_snapshot(second: i64, read_bps: f64) -> DiskSnapshot {
+        DiskSnapshot {
+            ts: DateTime::<Utc>::from_timestamp(second, 0).unwrap(),
+            write_bps: 0.0,
+            write_iops: 0.0,
+            read_bps,
         }
     }
 
@@ -430,8 +469,39 @@ mod tests {
     }
 
     #[test]
+    fn etw_sustain_does_not_cross_same_name_processes() {
+        let cfg = quiet_disk_config();
+        let mut state = AlertState::new();
+        let first = writer(10.0 * 1024.0 * 1024.0);
+        let mut second = first.clone();
+        second.pid = 43;
+        let wl = Whitelist::default();
+
+        state.on_tick(&cfg, &snapshot(0, 0.0), &[first], &[], &wl, true);
+        let outcomes = state.on_tick(&cfg, &snapshot(2, 0.0), &[second], &[], &wl, true);
+
+        assert!(outcomes.is_empty());
+    }
+
+    #[test]
+    fn etw_system_io_does_not_raise_app_alert() {
+        let cfg = quiet_disk_config();
+        let mut state = AlertState::new();
+        let mut system = writer(10.0 * 1024.0 * 1024.0);
+        system.name = "System".into();
+        system.pid = 4;
+        let wl = Whitelist::default();
+
+        state.on_tick(&cfg, &snapshot(0, 0.0), &[system.clone()], &[], &wl, true);
+        let outcomes = state.on_tick(&cfg, &snapshot(2, 0.0), &[system], &[], &wl, true);
+
+        assert!(outcomes.is_empty());
+    }
+
+    #[test]
     fn physical_disk_alert_still_fires_without_etw() {
         let mut cfg = quiet_disk_config();
+        cfg.full_disk_write_alert = true;
         cfg.write_bytes_threshold = 1024 * 1024;
         let mut state = AlertState::new();
         let process = writer(2.0 * 1024.0 * 1024.0);
@@ -457,5 +527,124 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert!(outcomes[0].culprit.is_none());
         assert!(!outcomes[0].suppressed);
+    }
+
+    #[test]
+    fn physical_disk_write_alert_stays_off_when_disabled() {
+        let mut cfg = quiet_disk_config();
+        cfg.write_bytes_threshold = 1024 * 1024;
+        let mut state = AlertState::new();
+        let process = writer(2.0 * 1024.0 * 1024.0);
+        let wl = Whitelist::default();
+
+        state.on_tick(
+            &cfg,
+            &snapshot(0, 10.0 * 1024.0 * 1024.0),
+            &[process.clone()],
+            &[],
+            &wl,
+            false,
+        );
+        let outcomes = state.on_tick(
+            &cfg,
+            &snapshot(2, 10.0 * 1024.0 * 1024.0),
+            &[process],
+            &[],
+            &wl,
+            false,
+        );
+
+        assert!(outcomes.is_empty());
+    }
+
+    #[test]
+    fn etw_read_alert_defaults_to_per_app_only() {
+        let mut cfg = quiet_disk_config();
+        cfg.read_sustain_sec = 1;
+        cfg.read_bytes_threshold = 1024 * 1024;
+        cfg.read_write_ratio = 1.0;
+        cfg.app_read_bytes_threshold = 1024 * 1024;
+        cfg.app_read_write_ratio = 1.0;
+        let mut state = AlertState::new();
+        let process = reader(10.0 * 1024.0 * 1024.0);
+        let wl = Whitelist::default();
+
+        state.on_tick(
+            &cfg,
+            &read_snapshot(0, 100.0 * 1024.0 * 1024.0),
+            &[],
+            &[process.clone()],
+            &wl,
+            true,
+        );
+        let outcomes = state.on_tick(
+            &cfg,
+            &read_snapshot(2, 100.0 * 1024.0 * 1024.0),
+            &[],
+            &[process],
+            &wl,
+            true,
+        );
+
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].kind, AlertKind::Read);
+        assert_eq!(outcomes[0].culprit.as_ref().unwrap().0, "indexer");
+    }
+
+    #[test]
+    fn physical_disk_read_alert_requires_its_switch() {
+        let mut cfg = quiet_disk_config();
+        cfg.read_sustain_sec = 1;
+        cfg.read_bytes_threshold = 1024 * 1024;
+        cfg.read_write_ratio = 1.0;
+        let mut state = AlertState::new();
+        let wl = Whitelist::default();
+
+        state.on_tick(
+            &cfg,
+            &read_snapshot(0, 10.0 * 1024.0 * 1024.0),
+            &[],
+            &[],
+            &wl,
+            false,
+        );
+        assert!(state
+            .on_tick(
+                &cfg,
+                &read_snapshot(2, 10.0 * 1024.0 * 1024.0),
+                &[],
+                &[],
+                &wl,
+                false,
+            )
+            .is_empty());
+
+        cfg.full_disk_read_alert = true;
+        state.on_tick(
+            &cfg,
+            &read_snapshot(3, 10.0 * 1024.0 * 1024.0),
+            &[],
+            &[],
+            &wl,
+            false,
+        );
+        let outcomes = state.on_tick(
+            &cfg,
+            &read_snapshot(5, 10.0 * 1024.0 * 1024.0),
+            &[],
+            &[],
+            &wl,
+            false,
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].kind, AlertKind::Read);
+        assert!(outcomes[0].culprit.is_none());
+    }
+
+    #[test]
+    fn clock_rollback_does_not_bypass_cooldown() {
+        let last = DateTime::<Utc>::from_timestamp(100, 0).unwrap();
+        let now = DateTime::<Utc>::from_timestamp(90, 0).unwrap();
+        assert!(!cooldown_elapsed(now, last, 60));
     }
 }

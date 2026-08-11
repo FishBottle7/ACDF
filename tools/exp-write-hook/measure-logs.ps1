@@ -1,4 +1,5 @@
-# Measure ~/.codex logs_* size growth (exp: silent-drop should flatten Host growth on SSD).
+# Measure ~/.codex logs_* allocated file size. Size alone does not prove whether
+# the ACDF trigger is dropping new rows; SQLite/WAL files may retain allocation.
 #   pwsh -File tools\exp-write-hook\measure-logs.ps1
 #   pwsh -File tools\exp-write-hook\measure-logs.ps1 -Watch -Seconds 5
 

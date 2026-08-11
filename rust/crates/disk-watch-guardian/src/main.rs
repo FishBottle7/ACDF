@@ -1,12 +1,15 @@
-//! ACDF Hook Guardian — isolated Frida session manager.
+//! ACDF Guardian: persistent SQLite trigger protection plus isolated telemetry.
 //!
-//! Architecture approved 2026-07-29: the daemon owns policy/lifecycle/IPC while
-//! this worker isolates Frida and reports one in-memory aggregate over stdout.
+//! The SQLite trigger performs the drop. Frida only observes the log INSERT
+//! builder and never replaces file APIs or changes SQLite return values.
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod sqlite_trigger;
 
 use anyhow::{bail, Context, Result};
 use disk_watch_core::{data_dir, GuardianStatus};
 use serde::{Deserialize, Serialize};
+use sqlite_trigger::{ensure_trigger, fingerprint, latest_logs_database, EnsureOutcome};
 use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs;
@@ -23,13 +26,15 @@ const STATUS_PREFIX: &str = "ACDF_GUARDIAN ";
 const HOOK_PREFIX: &str = "ACDF_EVENT ";
 const POLL: Duration = Duration::from_millis(250);
 const EMIT_EVERY: Duration = Duration::from_secs(1);
-const PERSIST_EVERY: Duration = Duration::from_secs(60);
+const PERSIST_EVERY: Duration = Duration::from_secs(10 * 60);
+const TRIGGER_SCAN_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Args {
     parent_pid: u32,
     frida: Option<PathBuf>,
     script: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +46,14 @@ struct Counters {
     real_write: u64,
     flush_drop: u64,
     tracked: u64,
+    observed_entries: u64,
+    observed_bytes: u64,
+    log_handle_discoveries: u64,
+    tracked_log_handles: u64,
+    log_write_calls: u64,
+    log_write_bytes: u64,
+    log_flush_calls: u64,
+    log_mapped_views: u64,
 }
 
 impl Counters {
@@ -50,6 +63,15 @@ impl Counters {
         self.drop_bytes = self.drop_bytes.saturating_add(rhs.drop_bytes);
         self.real_write = self.real_write.saturating_add(rhs.real_write);
         self.flush_drop = self.flush_drop.saturating_add(rhs.flush_drop);
+        self.observed_entries = self.observed_entries.saturating_add(rhs.observed_entries);
+        self.observed_bytes = self.observed_bytes.saturating_add(rhs.observed_bytes);
+        self.log_handle_discoveries = self
+            .log_handle_discoveries
+            .saturating_add(rhs.log_handle_discoveries);
+        self.log_write_calls = self.log_write_calls.saturating_add(rhs.log_write_calls);
+        self.log_write_bytes = self.log_write_bytes.saturating_add(rhs.log_write_bytes);
+        self.log_flush_calls = self.log_flush_calls.saturating_add(rhs.log_flush_calls);
+        self.log_mapped_views = self.log_mapped_views.saturating_add(rhs.log_mapped_views);
     }
 }
 
@@ -63,6 +85,15 @@ struct LifetimeStats {
     dropped_write_calls: u64,
     dropped_bytes: u64,
     suppressed_flush_calls: u64,
+    observed_log_entries: u64,
+    observed_log_bytes: u64,
+    observed_log_handle_discoveries: u64,
+    observed_log_write_calls: u64,
+    observed_log_write_bytes: u64,
+    observed_log_flush_calls: u64,
+    observed_log_mapped_views: u64,
+    trigger_installs: u64,
+    checkpoint_writes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +114,22 @@ struct HookEvent {
     flush_drop: u64,
     #[serde(default)]
     tracked: u64,
+    #[serde(default, rename = "observedEntries")]
+    observed_entries: u64,
+    #[serde(default, rename = "observedBytes")]
+    observed_bytes: u64,
+    #[serde(default, rename = "logHandleDiscoveries")]
+    log_handle_discoveries: u64,
+    #[serde(default, rename = "trackedLogHandles")]
+    tracked_log_handles: u64,
+    #[serde(default, rename = "logWriteCalls")]
+    log_write_calls: u64,
+    #[serde(default, rename = "logWriteBytes")]
+    log_write_bytes: u64,
+    #[serde(default, rename = "logFlushCalls")]
+    log_flush_calls: u64,
+    #[serde(default, rename = "logMappedViews")]
+    log_mapped_views: u64,
     #[serde(default)]
     error: Option<String>,
 }
@@ -96,8 +143,22 @@ impl HookEvent {
             real_write: self.real_write,
             flush_drop: self.flush_drop,
             tracked: self.tracked,
+            observed_entries: self.observed_entries,
+            observed_bytes: self.observed_bytes,
+            log_handle_discoveries: self.log_handle_discoveries,
+            tracked_log_handles: self.tracked_log_handles,
+            log_write_calls: self.log_write_calls,
+            log_write_bytes: self.log_write_bytes,
+            log_flush_calls: self.log_flush_calls,
+            log_mapped_views: self.log_mapped_views,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct ProtectedDatabase {
+    path: PathBuf,
+    fingerprint: sqlite_trigger::DatabaseFingerprint,
 }
 
 struct FridaSession {
@@ -189,24 +250,54 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = parse_args()?;
-    let frida = args.frida.map(Ok).unwrap_or_else(find_frida)?;
-    let script = args.script.map(Ok).unwrap_or_else(find_hook_script)?;
-    if !frida.is_file() {
-        bail!("frida executable not found: {}", frida.display());
-    }
-    if !script.is_file() {
-        bail!("hook script not found: {}", script.display());
-    }
+    let codex_home = args.codex_home.unwrap_or_else(default_codex_home);
+    let mut observer_error = None;
+    let frida = match args.frida.map(Ok).unwrap_or_else(find_frida) {
+        Ok(path) if path.is_file() => Some(path),
+        Ok(path) => {
+            observer_error = Some(format!("frida executable not found: {}", path.display()));
+            None
+        }
+        Err(error) => {
+            observer_error = Some(format!("observer unavailable: {error:#}"));
+            None
+        }
+    };
+    let script = match args.script.map(Ok).unwrap_or_else(find_hook_script) {
+        Ok(path) if path.is_file() => Some(path),
+        Ok(path) => {
+            observer_error = Some(format!("hook script not found: {}", path.display()));
+            None
+        }
+        Err(error) => {
+            observer_error = Some(format!("observer unavailable: {error:#}"));
+            None
+        }
+    };
+    let frida_job = if frida.is_some() && script.is_some() {
+        match FridaJob::new() {
+            Ok(job) => Some(job),
+            Err(error) => {
+                observer_error = Some(format!("observer job unavailable: {error:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let stats_path = data_dir().join("guardian-stats.json");
-    let frida_job = FridaJob::new()?;
     let base = load_lifetime(&stats_path);
     let mut completed = Counters::default();
     let mut run_attach_sessions = 0u64;
+    let mut run_trigger_installs = 0u64;
+    let mut checkpoint_writes = base.checkpoint_writes;
     let mut last_persisted = base.clone();
     let mut sessions: HashMap<u32, FridaSession> = HashMap::new();
     let mut retry_after: HashMap<u32, Instant> = HashMap::new();
-    let mut last_error: Option<String> = None;
+    let mut protected_database: Option<ProtectedDatabase> = None;
+    let mut trigger_error: Option<String> = None;
+    let mut stats_error: Option<String> = None;
     let (line_tx, line_rx) = mpsc::channel::<OutputLine>();
     let stop = Arc::new(AtomicBool::new(false));
     if args.parent_pid != 0 {
@@ -216,6 +307,7 @@ fn run() -> Result<()> {
     let mut system = System::new();
     let mut last_emit = Instant::now() - EMIT_EVERY;
     let mut last_persist = Instant::now();
+    let mut last_trigger_scan = Instant::now() - TRIGGER_SCAN_EVERY;
 
     loop {
         system.refresh_processes(ProcessesToUpdate::All, true);
@@ -224,11 +316,27 @@ fn run() -> Result<()> {
         }
         let codex_pids = native_codex_pids(&system);
 
+        if last_trigger_scan.elapsed() >= TRIGGER_SCAN_EVERY {
+            match refresh_trigger(&codex_home, &mut protected_database) {
+                Ok(installed) => {
+                    if installed {
+                        run_trigger_installs = run_trigger_installs.saturating_add(1);
+                    }
+                    trigger_error = None;
+                }
+                Err(error) => {
+                    protected_database = None;
+                    trigger_error = Some(format!("trigger protection unavailable: {error:#}"));
+                }
+            }
+            last_trigger_scan = Instant::now();
+        }
+
         drain_output(
             &line_rx,
             &mut sessions,
             &mut run_attach_sessions,
-            &mut last_error,
+            &mut observer_error,
         );
 
         let ended: Vec<u32> = sessions
@@ -236,13 +344,13 @@ fn run() -> Result<()> {
             .filter_map(|(&pid, session)| match session.child.try_wait() {
                 Ok(Some(status)) => {
                     if !status.success() {
-                        last_error = Some(format!("Frida PID {pid} exited: {status}"));
+                        observer_error = Some(format!("Frida PID {pid} exited: {status}"));
                     }
                     Some(pid)
                 }
                 Ok(None) => None,
                 Err(error) => {
-                    last_error = Some(format!("Frida PID {pid} status failed: {error}"));
+                    observer_error = Some(format!("Frida PID {pid} status failed: {error}"));
                     Some(pid)
                 }
             })
@@ -254,35 +362,49 @@ fn run() -> Result<()> {
             retry_after.insert(pid, Instant::now() + Duration::from_secs(2));
         }
 
-        for &pid in &codex_pids {
-            if sessions.contains_key(&pid)
-                || retry_after
-                    .get(&pid)
-                    .map(|at| *at > Instant::now())
-                    .unwrap_or(false)
-            {
-                continue;
-            }
-            match spawn_frida(pid, &frida, &script, &frida_job, line_tx.clone()) {
-                Ok(session) => {
-                    sessions.insert(pid, session);
-                    retry_after.remove(&pid);
+        if protected_database.is_none() {
+            stop_sessions(&mut sessions, &mut completed);
+        } else if let (Some(frida), Some(script), Some(job)) =
+            (frida.as_ref(), script.as_ref(), frida_job.as_ref())
+        {
+            for &pid in &codex_pids {
+                if sessions.contains_key(&pid)
+                    || retry_after
+                        .get(&pid)
+                        .map(|at| *at > Instant::now())
+                        .unwrap_or(false)
+                {
+                    continue;
                 }
-                Err(error) => {
-                    last_error = Some(format!("attach PID {pid}: {error:#}"));
-                    retry_after.insert(pid, Instant::now() + Duration::from_secs(5));
+                match spawn_frida(pid, frida, script, job, line_tx.clone()) {
+                    Ok(session) => {
+                        sessions.insert(pid, session);
+                        retry_after.remove(&pid);
+                    }
+                    Err(error) => {
+                        observer_error = Some(format!("attach PID {pid}: {error:#}"));
+                        retry_after.insert(pid, Instant::now() + Duration::from_secs(5));
+                    }
                 }
             }
         }
         retry_after.retain(|pid, _| codex_pids.contains(pid));
+
+        let last_error = trigger_error
+            .clone()
+            .or_else(|| observer_error.clone())
+            .or_else(|| stats_error.clone());
 
         if last_emit.elapsed() >= EMIT_EVERY {
             let status = make_status(
                 &base,
                 completed,
                 run_attach_sessions,
+                run_trigger_installs,
+                checkpoint_writes,
                 &codex_pids,
                 &sessions,
+                protected_database.as_ref(),
                 last_error.clone(),
             );
             emit_status(&status);
@@ -294,14 +416,26 @@ fn run() -> Result<()> {
                 &base,
                 completed,
                 run_attach_sessions,
+                run_trigger_installs,
+                checkpoint_writes,
                 &codex_pids,
                 &sessions,
+                protected_database.as_ref(),
                 last_error.clone(),
             );
-            let lifetime = lifetime_from_status(&status);
-            if lifetime_numbers(&lifetime) != lifetime_numbers(&last_persisted) {
-                persist_lifetime(&stats_path, &lifetime)?;
-                last_persisted = lifetime;
+            let mut lifetime = lifetime_from_status(&status);
+            if lifetime_work_numbers(&lifetime) != lifetime_work_numbers(&last_persisted) {
+                lifetime.checkpoint_writes = checkpoint_writes.saturating_add(1);
+                match persist_lifetime(&stats_path, &lifetime) {
+                    Ok(()) => {
+                        checkpoint_writes = lifetime.checkpoint_writes;
+                        last_persisted = lifetime;
+                        stats_error = None;
+                    }
+                    Err(error) => {
+                        stats_error = Some(format!("persist guardian stats: {error:#}"));
+                    }
+                }
             }
             last_persist = Instant::now();
         }
@@ -309,20 +443,23 @@ fn run() -> Result<()> {
         thread::sleep(POLL);
     }
 
-    for (_, mut session) in sessions.drain() {
-        let _ = session.child.kill();
-        let _ = session.child.wait();
-        completed.add_assign(session.counters);
-    }
+    stop_sessions(&mut sessions, &mut completed);
     let final_status = make_status(
         &base,
         completed,
         run_attach_sessions,
+        run_trigger_installs,
+        checkpoint_writes,
         &BTreeSet::new(),
         &sessions,
-        last_error,
+        protected_database.as_ref(),
+        trigger_error.or(observer_error).or(stats_error),
     );
-    persist_lifetime(&stats_path, &lifetime_from_status(&final_status))?;
+    let mut lifetime = lifetime_from_status(&final_status);
+    if lifetime_work_numbers(&lifetime) != lifetime_work_numbers(&last_persisted) {
+        lifetime.checkpoint_writes = checkpoint_writes.saturating_add(1);
+        persist_lifetime(&stats_path, &lifetime)?;
+    }
     Ok(())
 }
 
@@ -345,10 +482,57 @@ fn parse_args() -> Result<Args> {
             "--script" => {
                 parsed.script = Some(args.next().context("--script requires a path")?.into())
             }
+            "--codex-home" => {
+                parsed.codex_home =
+                    Some(args.next().context("--codex-home requires a path")?.into())
+            }
             other => bail!("unknown argument: {other}"),
         }
     }
     Ok(parsed)
+}
+
+fn default_codex_home() -> PathBuf {
+    env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".codex")))
+        .unwrap_or_else(|| PathBuf::from(r".\.codex"))
+}
+
+fn refresh_trigger(codex_home: &Path, protected: &mut Option<ProtectedDatabase>) -> Result<bool> {
+    let Some(path) = latest_logs_database(codex_home) else {
+        *protected = None;
+        return Ok(false);
+    };
+    let current_fingerprint =
+        fingerprint(&path).with_context(|| format!("fingerprint {}", path.display()))?;
+    if protected
+        .as_ref()
+        .is_some_and(|known| known.path == path && known.fingerprint == current_fingerprint)
+    {
+        return Ok(false);
+    }
+
+    let outcome = ensure_trigger(&path)?;
+    if outcome == EnsureOutcome::MissingTable {
+        *protected = None;
+        return Ok(false);
+    }
+    let installed = outcome == EnsureOutcome::Installed;
+    *protected = Some(ProtectedDatabase {
+        fingerprint: fingerprint(&path)
+            .with_context(|| format!("fingerprint protected {}", path.display()))?,
+        path,
+    });
+    Ok(installed)
+}
+
+fn stop_sessions(sessions: &mut HashMap<u32, FridaSession>, completed: &mut Counters) {
+    for (_, mut session) in sessions.drain() {
+        let _ = session.child.kill();
+        let _ = session.child.wait();
+        completed.add_assign(session.counters);
+    }
 }
 
 fn find_frida() -> Result<PathBuf> {
@@ -406,19 +590,19 @@ fn find_hook_script() -> Result<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("tools/exp-write-hook/drop_logs_writes.js"));
-            candidates.push(dir.join("exp-write-hook/drop_logs_writes.js"));
-            candidates.push(dir.join("../../../tools/exp-write-hook/drop_logs_writes.js"));
+            candidates.push(dir.join("tools/exp-write-hook/observe_log_inserts.js"));
+            candidates.push(dir.join("exp-write-hook/observe_log_inserts.js"));
+            candidates.push(dir.join("../../../tools/exp-write-hook/observe_log_inserts.js"));
         }
     }
     candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../tools/exp-write-hook/drop_logs_writes.js"),
+            .join("../../../tools/exp-write-hook/observe_log_inserts.js"),
     );
     candidates
         .into_iter()
         .find(|p| p.is_file())
-        .context("tools/exp-write-hook/drop_logs_writes.js not found")
+        .context("tools/exp-write-hook/observe_log_inserts.js not found")
 }
 
 fn parent_is_alive(system: &System, parent_pid: u32) -> bool {
@@ -550,6 +734,9 @@ fn total_counters(completed: Counters, sessions: &HashMap<u32, FridaSession>) ->
     for session in sessions.values() {
         total.add_assign(session.counters);
         total.tracked = total.tracked.saturating_add(session.counters.tracked);
+        total.tracked_log_handles = total
+            .tracked_log_handles
+            .saturating_add(session.counters.tracked_log_handles);
     }
     total
 }
@@ -558,8 +745,11 @@ fn make_status(
     base: &LifetimeStats,
     completed: Counters,
     run_attach_sessions: u64,
+    run_trigger_installs: u64,
+    checkpoint_writes: u64,
     codex_pids: &BTreeSet<u32>,
     sessions: &HashMap<u32, FridaSession>,
+    protected: Option<&ProtectedDatabase>,
     last_error: Option<String>,
 ) -> GuardianStatus {
     let total = total_counters(completed, sessions);
@@ -586,6 +776,31 @@ fn make_status(
         dropped_bytes: base.dropped_bytes.saturating_add(total.drop_bytes),
         suppressed_flush_calls: base.suppressed_flush_calls.saturating_add(total.flush_drop),
         attach_sessions: base.attach_sessions.saturating_add(run_attach_sessions),
+        observed_log_entries: base
+            .observed_log_entries
+            .saturating_add(total.observed_entries),
+        observed_log_bytes: base.observed_log_bytes.saturating_add(total.observed_bytes),
+        observed_log_handle_discoveries: base
+            .observed_log_handle_discoveries
+            .saturating_add(total.log_handle_discoveries),
+        tracked_log_handles: total.tracked_log_handles,
+        observed_log_write_calls: base
+            .observed_log_write_calls
+            .saturating_add(total.log_write_calls),
+        observed_log_write_bytes: base
+            .observed_log_write_bytes
+            .saturating_add(total.log_write_bytes),
+        observed_log_flush_calls: base
+            .observed_log_flush_calls
+            .saturating_add(total.log_flush_calls),
+        observed_log_mapped_views: base
+            .observed_log_mapped_views
+            .saturating_add(total.log_mapped_views),
+        trigger_installs: base.trigger_installs.saturating_add(run_trigger_installs),
+        checkpoint_writes,
+        trigger_active: protected.is_some(),
+        protected_database: protected.map(|db| db.path.to_string_lossy().into_owned()),
+        observer_ready: sessions.values().any(|session| session.ready),
         last_error,
         updated_unix_ms: chrono::Utc::now().timestamp_millis(),
     }
@@ -603,31 +818,49 @@ fn load_lifetime(path: &Path) -> LifetimeStats {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_else(|| LifetimeStats {
-            schema: 1,
+            schema: 3,
             ..Default::default()
         })
 }
 
 fn lifetime_from_status(status: &GuardianStatus) -> LifetimeStats {
     LifetimeStats {
-        schema: 1,
+        schema: 3,
         updated: chrono::Utc::now().to_rfc3339(),
         attach_sessions: status.attach_sessions,
         matched_handles: status.matched_handles,
         dropped_write_calls: status.dropped_write_calls,
         dropped_bytes: status.dropped_bytes,
         suppressed_flush_calls: status.suppressed_flush_calls,
+        observed_log_entries: status.observed_log_entries,
+        observed_log_bytes: status.observed_log_bytes,
+        observed_log_handle_discoveries: status.observed_log_handle_discoveries,
+        observed_log_write_calls: status.observed_log_write_calls,
+        observed_log_write_bytes: status.observed_log_write_bytes,
+        observed_log_flush_calls: status.observed_log_flush_calls,
+        observed_log_mapped_views: status.observed_log_mapped_views,
+        trigger_installs: status.trigger_installs,
+        checkpoint_writes: status.checkpoint_writes,
     }
 }
 
-fn lifetime_numbers(stats: &LifetimeStats) -> (u64, u64, u64, u64, u64) {
-    (
+fn lifetime_work_numbers(stats: &LifetimeStats) -> [u64; 14] {
+    [
         stats.attach_sessions,
         stats.matched_handles,
         stats.dropped_write_calls,
         stats.dropped_bytes,
         stats.suppressed_flush_calls,
-    )
+        stats.observed_log_entries,
+        stats.observed_log_bytes,
+        stats.observed_log_handle_discoveries,
+        stats.observed_log_write_calls,
+        stats.observed_log_write_bytes,
+        stats.observed_log_flush_calls,
+        stats.observed_log_mapped_views,
+        stats.trigger_installs,
+        u64::from(stats.schema),
+    ]
 }
 
 fn persist_lifetime(path: &Path, stats: &LifetimeStats) -> Result<()> {
@@ -653,18 +886,18 @@ mod tests {
     #[test]
     fn parses_prefixed_hook_event() {
         let event = parse_hook_event(
-            "[acdf-drop] ACDF_EVENT {\"type\":\"stats\",\"pid\":42,\"dropWrite\":7,\"dropBytes\":99}",
+            "[acdf-observe] ACDF_EVENT {\"type\":\"stats\",\"pid\":42,\"observedEntries\":7,\"observedBytes\":99}",
         )
         .unwrap();
         assert_eq!(event.pid, 42);
-        assert_eq!(event.drop_write, 7);
-        assert_eq!(event.drop_bytes, 99);
+        assert_eq!(event.observed_entries, 7);
+        assert_eq!(event.observed_bytes, 99);
     }
 
     #[test]
     fn total_keeps_persisted_base_separate() {
         let base = LifetimeStats {
-            schema: 1,
+            schema: 2,
             dropped_write_calls: 10,
             dropped_bytes: 100,
             ..Default::default()
@@ -677,8 +910,11 @@ mod tests {
                 ..Default::default()
             },
             1,
+            0,
+            0,
             &BTreeSet::new(),
             &HashMap::new(),
+            None,
             None,
         );
         assert_eq!(status.dropped_write_calls, 12);

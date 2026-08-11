@@ -396,7 +396,7 @@ function Undo-Deploy {
     Log '=== undo ==='
     if (Test-Path $ramScript) {
         try { & pwsh -NoProfile -ExecutionPolicy Bypass -File $ramScript -UninstallStartup } catch {}
-        try { & pwsh -NoProfile -ExecutionPolicy Bypass -File $ramScript -Disable } catch {}
+        try { & pwsh -NoProfile -ExecutionPolicy Bypass -File $ramScript -Disable -CopyBack } catch {}
     }
     Remove-UserPathDir $binDir
     Remove-Item -LiteralPath $shimCmd, $shimPs1 -Force -ErrorAction SilentlyContinue

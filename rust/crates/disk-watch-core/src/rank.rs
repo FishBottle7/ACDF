@@ -6,10 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::EtwProcessBytes;
+
 const MAX_PROCS: usize = 40;
 const SAVE_EVERY_SECS: u64 = 20;
-/// v1 = raw Process IO; v2 = forced physical-disk attribution; v3 = capped estimate.
-const SCHEMA: u32 = 3;
+/// v1 = raw Process IO; v2 = forced physical attribution; v3 = capped estimate;
+/// v4 = modern Kernel-Disk ETW attribution (clears mixed classic/fallback totals).
+const SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RankSnapshot {
@@ -131,8 +134,8 @@ impl RankStore {
         t_unix: f64,
         write_bytes: u64,
         read_bytes: u64,
-        writers: &[(String, u64)],
-        readers: &[(String, u64)],
+        writers: &[EtwProcessBytes],
+        readers: &[EtwProcessBytes],
     ) {
         self.last_t = Some(t_unix);
         let w_mb = write_bytes as f64 / (1024.0 * 1024.0);
@@ -231,7 +234,7 @@ fn attribute_disk_capped(
 /// ETW bytes are disk IO, but keep the total invariant if an event stream is incomplete.
 fn attribute_exact(
     map: &mut HashMap<String, f64>,
-    amounts: &[(String, u64)],
+    amounts: &[EtwProcessBytes],
     total_mb: f64,
 ) -> f64 {
     if total_mb <= 0.0 {
@@ -239,8 +242,8 @@ fn attribute_exact(
     }
     let raw_mb: f64 = amounts
         .iter()
-        .filter(|(name, bytes)| !name.is_empty() && *bytes > 0)
-        .map(|(_, bytes)| *bytes as f64 / (1024.0 * 1024.0))
+        .filter(|process| !process.name.is_empty() && process.bytes > 0)
+        .map(|process| process.bytes as f64 / (1024.0 * 1024.0))
         .sum();
     if raw_mb <= 0.0 {
         return 0.0;
@@ -248,12 +251,12 @@ fn attribute_exact(
 
     let scale = (total_mb / raw_mb).min(1.0);
     let mut attributed = 0.0;
-    for (name, bytes) in amounts {
-        if name.is_empty() || *bytes == 0 {
+    for process in amounts {
+        if process.name.is_empty() || process.bytes == 0 {
             continue;
         }
-        let mb = *bytes as f64 / (1024.0 * 1024.0) * scale;
-        *map.entry(name.clone()).or_insert(0.0) += mb;
+        let mb = process.bytes as f64 / (1024.0 * 1024.0) * scale;
+        *map.entry(process.name.clone()).or_insert(0.0) += mb;
         attributed += mb;
     }
     attributed.min(total_mb)
