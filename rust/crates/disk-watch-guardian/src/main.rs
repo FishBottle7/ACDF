@@ -305,9 +305,11 @@ fn run() -> Result<()> {
     }
 
     let mut system = System::new();
-    let mut last_emit = Instant::now() - EMIT_EVERY;
+    let now = Instant::now();
+    let mut last_emit = now.checked_sub(EMIT_EVERY).unwrap_or(now);
     let mut last_persist = Instant::now();
-    let mut last_trigger_scan = Instant::now() - TRIGGER_SCAN_EVERY;
+    let now = Instant::now();
+    let mut last_trigger_scan = now.checked_sub(TRIGGER_SCAN_EVERY).unwrap_or(now);
 
     loop {
         system.refresh_processes(ProcessesToUpdate::All, true);

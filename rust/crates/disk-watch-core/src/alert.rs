@@ -54,8 +54,8 @@ pub struct AlertState {
     // ETW process identity must include PID; Edge/WebView commonly have many instances.
     proc_write: HashMap<(String, u32), ProcTrack>,
     proc_read: HashMap<(String, u32), ProcTrack>,
-    last_proc_write_alert: Option<((String, u32), DateTime<Utc>)>,
-    last_proc_read_alert: Option<((String, u32), DateTime<Utc>)>,
+    last_proc_write_alert: Option<DateTime<Utc>>,
+    last_proc_read_alert: Option<DateTime<Utc>>,
 }
 
 impl AlertState {
@@ -122,17 +122,15 @@ impl AlertState {
                         .map(|t0| (now - t0).num_milliseconds().max(0) as u64)
                         .unwrap_or(0);
                     if held_ms >= u64::from(w_sustain) * 1000 {
-                        // cooldown per process
+                        // The UI exposes one cooldown per alert kind, so a
+                        // burst of different processes must not bypass it.
                         let cooled = self
                             .last_proc_write_alert
-                            .as_ref()
-                            .map(|(last_key, t)| {
-                                last_key != &key || cooldown_elapsed(now, *t, cfg.cooldown_sec)
-                            })
+                            .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                             .unwrap_or(true);
                         if cooled {
                             let avg_w = mean(t.rate_window.iter().copied());
-                            self.last_proc_write_alert = Some((key, now));
+                            self.last_proc_write_alert = Some(now);
                             t.first_hot = None; // require re-hold after alert
                             let dur = ((held_ms + 500) / 1000).max(1) as u32;
                             out.push(TickOutcome {
@@ -189,14 +187,11 @@ impl AlertState {
                     if held_ms >= u64::from(r_sustain) * 1000 {
                         let cooled = self
                             .last_proc_read_alert
-                            .as_ref()
-                            .map(|(last_key, t)| {
-                                last_key != &key || cooldown_elapsed(now, *t, cfg.cooldown_sec)
-                            })
+                            .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                             .unwrap_or(true);
                         if cooled {
                             let avg_r = mean(t.rate_window.iter().copied());
-                            self.last_proc_read_alert = Some((key, now));
+                            self.last_proc_read_alert = Some(now);
                             t.first_hot = None;
                             let dur = ((held_ms + 500) / 1000).max(1) as u32;
                             out.push(TickOutcome {
@@ -484,6 +479,37 @@ mod tests {
     }
 
     #[test]
+    fn app_write_cooldown_cannot_be_bypassed_by_another_process() {
+        let mut cfg = quiet_disk_config();
+        cfg.cooldown_sec = 60;
+        let mut state = AlertState::new();
+        let first = writer(10.0 * 1024.0 * 1024.0);
+        let mut second = first.clone();
+        second.name = "worker".into();
+        second.pid = 43;
+        let wl = Whitelist::default();
+
+        state.on_tick(&cfg, &snapshot(0, 0.0), &[first.clone()], &[], &wl, true);
+        assert_eq!(
+            state
+                .on_tick(&cfg, &snapshot(2, 0.0), &[first], &[], &wl, true)
+                .len(),
+            1
+        );
+        state.on_tick(
+            &cfg,
+            &snapshot(3, 0.0),
+            &[second.clone()],
+            &[],
+            &wl,
+            true,
+        );
+        assert!(state
+            .on_tick(&cfg, &snapshot(5, 0.0), &[second], &[], &wl, true)
+            .is_empty());
+    }
+
+    #[test]
     fn etw_system_io_does_not_raise_app_alert() {
         let cfg = quiet_disk_config();
         let mut state = AlertState::new();
@@ -589,6 +615,109 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].kind, AlertKind::Read);
         assert_eq!(outcomes[0].culprit.as_ref().unwrap().0, "indexer");
+    }
+
+    #[test]
+    fn aggregate_read_cannot_alert_when_each_app_is_below_app_threshold() {
+        let mut cfg = quiet_disk_config();
+        cfg.full_disk_read_alert = false;
+        cfg.read_sustain_sec = 1;
+        cfg.read_bytes_threshold = 1024 * 1024;
+        cfg.app_read_bytes_threshold = 20 * 1024 * 1024;
+        cfg.app_read_write_ratio = 1.0;
+        let mut state = AlertState::new();
+        let mut first = reader(12.0 * 1024.0 * 1024.0);
+        first.name = "first".into();
+        let mut second = reader(12.0 * 1024.0 * 1024.0);
+        second.name = "second".into();
+        second.pid = 44;
+        let processes = vec![first, second];
+        let wl = Whitelist::default();
+
+        for second in [0, 2, 4] {
+            let outcomes = state.on_tick(
+                &cfg,
+                &read_snapshot(second, 200.0 * 1024.0 * 1024.0),
+                &[],
+                &processes,
+                &wl,
+                true,
+            );
+            assert!(outcomes.is_empty());
+        }
+    }
+
+    #[test]
+    fn app_read_must_itself_stay_above_app_threshold() {
+        let mut cfg = quiet_disk_config();
+        cfg.full_disk_read_alert = false;
+        cfg.read_sustain_sec = 1;
+        cfg.app_read_bytes_threshold = 20 * 1024 * 1024;
+        cfg.app_read_write_ratio = 1.0;
+        let mut state = AlertState::new();
+        let wl = Whitelist::default();
+
+        assert!(state
+            .on_tick(
+                &cfg,
+                &read_snapshot(0, 200.0 * 1024.0 * 1024.0),
+                &[],
+                &[reader(19.0 * 1024.0 * 1024.0)],
+                &wl,
+                true,
+            )
+            .is_empty());
+        assert!(state
+            .on_tick(
+                &cfg,
+                &read_snapshot(2, 200.0 * 1024.0 * 1024.0),
+                &[],
+                &[reader(21.0 * 1024.0 * 1024.0)],
+                &wl,
+                true,
+            )
+            .is_empty());
+        let outcomes = state.on_tick(
+            &cfg,
+            &read_snapshot(4, 200.0 * 1024.0 * 1024.0),
+            &[],
+            &[reader(21.0 * 1024.0 * 1024.0)],
+            &wl,
+            true,
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].culprit.as_ref().unwrap().0, "indexer");
+        assert!(outcomes[0].tops[0].read_bps > cfg.app_read_bytes_threshold as f64);
+    }
+
+    #[test]
+    fn app_read_ratio_uses_that_apps_own_write_rate() {
+        let mut cfg = quiet_disk_config();
+        cfg.full_disk_read_alert = false;
+        cfg.read_sustain_sec = 1;
+        cfg.app_read_bytes_threshold = 20 * 1024 * 1024;
+        cfg.app_read_write_ratio = 5.0;
+        let process = ProcessIo {
+            name: "indexer".into(),
+            pid: 43,
+            write_bps: 10.0 * 1024.0 * 1024.0,
+            read_bps: 30.0 * 1024.0 * 1024.0,
+        };
+        let mut state = AlertState::new();
+        let wl = Whitelist::default();
+
+        for second in [0, 2, 4] {
+            assert!(state
+                .on_tick(
+                    &cfg,
+                    &read_snapshot(second, 100.0 * 1024.0 * 1024.0),
+                    &[],
+                    &[process.clone()],
+                    &wl,
+                    true,
+                )
+                .is_empty());
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read};
 
 pub const IPC_ADDR: &str = "127.0.0.1:17865";
+pub const IPC_PROTOCOL_VERSION: u32 = 3;
 /// Maximum size of one JSON-line request or response, including the newline.
 pub const IPC_MAX_LINE: usize = 64 * 1024;
 
@@ -33,6 +34,9 @@ pub enum Request {
     Ping,
     Status,
     Rank,
+    RankWindow {
+        window_sec: u64,
+    },
     RankReset,
     /// GUI one-click: run tools/deploy-codex-protect.ps1 (logs RAM + PATH shim).
     DeployCodexProtect {
@@ -43,6 +47,11 @@ pub enum Request {
     GetConfig,
     /// Persist settings; daemon hot-reloads most fields (ETW needs process restart).
     SaveConfig {
+        config: Config,
+    },
+    /// Protocol-v2 config save. New clients use this so an old daemon cannot
+    /// accept the request while silently dropping fields it does not know.
+    SaveConfigV2 {
         config: Config,
     },
     ReloadWhitelist,
@@ -63,6 +72,8 @@ pub enum Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub ok: bool,
+    #[serde(default)]
+    pub protocol_version: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +94,7 @@ impl Response {
     fn base() -> Self {
         Self {
             ok: true,
+            protocol_version: IPC_PROTOCOL_VERSION,
             error: None,
             pong: None,
             status: None,
@@ -131,6 +143,7 @@ impl Response {
     pub fn err(msg: impl Into<String>) -> Self {
         Self {
             ok: false,
+            protocol_version: IPC_PROTOCOL_VERSION,
             error: Some(msg.into()),
             pong: None,
             status: None,

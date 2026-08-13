@@ -134,6 +134,7 @@ mod windows_impl {
                 .try_into()
                 .expect("the five PDH counters are registered above");
 
+            let now = Instant::now();
             let mut s = Self {
                 query,
                 disk_write,
@@ -142,7 +143,7 @@ mod windows_impl {
                 proc_write,
                 proc_read,
                 primed: false,
-                last_collect: Instant::now() - Duration::from_secs(10),
+                last_collect: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
             };
             // Prime rate counters
             s.collect_raw()?;

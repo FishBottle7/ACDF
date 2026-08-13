@@ -17,6 +17,10 @@ pub const HOVER_WASH: Color32 = Color32::from_rgb(242, 244, 248);
 pub const PRESS_WASH: Color32 = Color32::from_rgb(234, 237, 243);
 pub const HAIRLINE: Color32 = Color32::from_rgb(231, 233, 238);
 pub const HAIRLINE_STRONG: Color32 = Color32::from_rgb(214, 218, 225);
+/// Structural edges that must be felt rather than seen — the nav rail boundary.
+/// The white-on-canvas colour step already separates them, so a full [`HAIRLINE`]
+/// there reads as a hard rule.
+pub const HAIRLINE_SOFT: Color32 = Color32::from_rgb(238, 240, 244);
 
 // ── ink ─────────────────────────────────────────────────────────────────────
 /// Primary text.
@@ -29,7 +33,13 @@ pub const INK_3: Color32 = Color32::from_rgb(133, 140, 152);
 pub const INK_4: Color32 = Color32::from_rgb(177, 183, 193);
 
 // ── brand ───────────────────────────────────────────────────────────────────
-pub const ACCENT: Color32 = Color32::from_rgb(43, 90, 224);
+/// Shared with the drawn mark, so the nav-rail badge, the window icon, the tray
+/// icon and `assets/icon.ico` are all the same blue.
+pub const ACCENT: Color32 = Color32::from_rgb(
+    acdf_mark::ACCENT_RGB[0],
+    acdf_mark::ACCENT_RGB[1],
+    acdf_mark::ACCENT_RGB[2],
+);
 pub const ACCENT_DEEP: Color32 = Color32::from_rgb(30, 70, 195);
 pub const ACCENT_WASH: Color32 = Color32::from_rgb(237, 242, 255);
 
@@ -73,7 +83,7 @@ pub mod motion {
 
 pub const RADIUS_CARD: u8 = 12;
 pub const RADIUS_CTRL: u8 = 8;
-pub const RADIUS_PILL: u8 = 999;
+pub const RADIUS_PILL: u8 = 255;
 
 /// Card elevation. Two stacked shadows read as "floating paper" instead of the
 /// single hard blur that makes flat UIs look cheap.
@@ -143,11 +153,26 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut st = (*ctx.style()).clone();
 
     st.text_styles = [
-        (TextStyle::Heading, FontId::new(size::TITLE, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(size::BODY, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(size::BODY, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(size::MICRO, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(size::SMALL, FontFamily::Monospace)),
+        (
+            TextStyle::Heading,
+            FontId::new(size::TITLE, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Body,
+            FontId::new(size::BODY, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Button,
+            FontId::new(size::BODY, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Small,
+            FontId::new(size::MICRO, FontFamily::Proportional),
+        ),
+        (
+            TextStyle::Monospace,
+            FontId::new(size::SMALL, FontFamily::Monospace),
+        ),
     ]
     .into();
 
@@ -209,9 +234,35 @@ pub fn apply_theme(ctx: &egui::Context) {
     st.spacing.menu_margin = Margin::same(6);
     st.spacing.interact_size = Vec2::new(40.0, 22.0);
     st.spacing.slider_rail_height = 4.0;
-    st.spacing.tooltip_width = 320.0;
+    st.spacing.tooltip_width = 340.0;
+
+    // Scroll bars are hidden app-wide (see the CentralPanel), so nothing here
+    // reserves a gutter. These values only matter for the nested log pane,
+    // where the bar stays invisible until the pointer is over it.
+    st.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 8.0,
+        floating_width: 3.0,
+        floating_allocated_width: 0.0,
+        handle_min_length: 36.0,
+        bar_inner_margin: 4.0,
+        bar_outer_margin: 0.0,
+        foreground_color: true,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 0.0,
+        active_handle_opacity: 0.28,
+        interact_handle_opacity: 0.55,
+    };
 
     st.animation_time = motion::BASE;
+
+    // Hints are the app's whole density strategy, so they must feel instant.
+    // egui's half-second default made them read as broken.
+    st.interaction.tooltip_delay = 0.06;
+    st.interaction.tooltip_grace_time = 0.4;
+    st.interaction.show_tooltips_only_when_still = false;
 
     ctx.set_style(st);
 }

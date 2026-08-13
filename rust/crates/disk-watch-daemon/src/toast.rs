@@ -69,9 +69,7 @@ fn sanitize_proc_name(proc: &str) -> String {
 
 /// Show toast: left-aligned text (no logo).
 /// - whitelist: process names → 加白 buttons
-pub fn show(title: &str, body: &str, whitelist: &[String]) {
-    ensure_aumid_registered();
-
+fn build_xml(title: &str, body: &str, whitelist: &[String]) -> String {
     let title = xml_escape(title);
     let mut lines: Vec<String> = body
         .lines()
@@ -101,9 +99,9 @@ pub fn show(title: &str, body: &str, whitelist: &[String]) {
         format!("<actions>{actions}</actions>")
     };
 
-    let xml = format!(
+    format!(
         r#"<?xml version="1.0"?>
-<toast activationType="protocol">
+<toast>
   <visual>
     <binding template="ToastGeneric">
       <text>{title}</text>
@@ -115,7 +113,12 @@ pub fn show(title: &str, body: &str, whitelist: &[String]) {
 </toast>"#,
         line0 = lines[0],
         line1 = lines[1],
-    );
+    )
+}
+
+pub fn show(title: &str, body: &str, whitelist: &[String]) {
+    ensure_aumid_registered();
+    let xml = build_xml(title, body, whitelist);
 
     if let Err(e) = show_xml(&xml) {
         // Elevated session / Focus Assist / quiet hours often surface here
@@ -138,6 +141,23 @@ pub fn show(title: &str, body: &str, whitelist: &[String]) {
                 let _ = writeln!(f, "[{ts}][toast] Show failed: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_action_produces_valid_toast_xml() {
+        let xml = build_xml(
+            "单应用扫盘",
+            "ETW确认 rustc(43)=42.0MB/s\n持续 3s",
+            &["rustc".into()],
+        );
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(&HSTRING::from(xml)).unwrap();
+        ToastNotification::CreateToastNotification(&doc).unwrap();
     }
 }
 

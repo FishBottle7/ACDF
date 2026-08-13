@@ -5,6 +5,7 @@ Rust 监控服务 + 原生 GUI。**通知只提供可逆的加白操作，不提
 | Crate（内部包名） | 可执行文件 |
 |-------------------|------------|
 | `disk-watch-core` | 库 |
+| `acdf-mark` | 库（图标） |
 | `disk-watch-daemon` | **`acdf-daemon.exe`** |
 | `disk-watch-guardian` | **`acdf-guardian.exe`**、**`acdf-etw-verify.exe`** |
 | `disk-watch-gui` | **`acdf-gui.exe`** |
@@ -19,6 +20,18 @@ IPC：`127.0.0.1:17865`
 ```powershell
 cd rust
 cargo build --release -p disk-watch-daemon -p disk-watch-guardian -p disk-watch-gui -p disk-watch-cli
+```
+
+### 图标
+
+ACDF 标志（圆角蓝底 + 白圈 + 白点）由 `acdf-mark` 按几何绘制，不存位图：
+
+- 每个 exe 的 build script 生成 16–256 px 多尺寸 `.ico` 并嵌入 Win32 资源（需要 Windows SDK 的 `rc.exe`，缺失时只告警不中断构建）；
+- 窗口/任务栏图标与托盘图标运行时现画，托盘按 `SM_CXSMICON` 出图；
+- 快捷方式与 Toast 用的 `assets/icon.ico`、`icon.png` 由同一处生成：
+
+```powershell
+cargo run -p acdf-mark --example gen-icons
 ```
 
 ## 运行
@@ -38,6 +51,8 @@ cargo build --release -p disk-watch-daemon -p disk-watch-guardian -p disk-watch-
 - `ACDF-Tray`：启动 `acdf-gui.exe --tray`，登录延迟 8 秒。此时只运行原生托盘消息泵，不初始化 GUI；首次点击“显示 ACDF”才创建窗口。
 
 关闭主窗口只会隐藏到托盘。左键托盘图标、选择“显示 ACDF”或再次启动 GUI 都会唤回同一实例，选择“退出”才会结束进程。托盘“静默模式”会继续采集、排行和记录，但禁止 daemon 发送系统通知。
+
+Windows 11 会把首次见到的托盘图标放进「隐藏图标」浮出层（`^`），这不是图标缺失。要固定到任务栏上：把它从浮出层拖到任务栏，或在「设置 → 个性化 → 任务栏 → 其他系统托盘图标」里打开 ACDF。系统没有提供让程序自己完成这件事的 API。
 
 ETW 生效时，单应用读写超过各自阈值会独立报警。整盘写入和整盘读取报警分别由
 `full_disk_write_alert`、`full_disk_read_alert` 控制，二者默认都关闭；因此默认不会

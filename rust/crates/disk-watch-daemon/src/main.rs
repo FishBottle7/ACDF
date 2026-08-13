@@ -154,21 +154,50 @@ fn alert_toast_body(
     }
 }
 
-fn etw_process_rates(amounts: &[EtwProcessBytes], elapsed_sec: f64, write: bool) -> Vec<ProcessIo> {
+fn etw_process_rates(
+    writers: &[EtwProcessBytes],
+    readers: &[EtwProcessBytes],
+    elapsed_sec: f64,
+) -> Vec<ProcessIo> {
     let elapsed_sec = elapsed_sec.max(0.001);
-    amounts
-        .iter()
-        .filter(|process| !process.name.is_empty() && process.bytes > 0)
-        .map(|process| {
-            let bps = process.bytes as f64 / elapsed_sec;
-            ProcessIo {
-                name: process.name.clone(),
-                pid: process.pid,
-                write_bps: if write { bps } else { 0.0 },
-                read_bps: if write { 0.0 } else { bps },
+    let mut merged = std::collections::HashMap::<u32, (String, u64, u64)>::new();
+    for process in writers {
+        if !process.name.is_empty() && process.bytes > 0 {
+            let entry = merged
+                .entry(process.pid)
+                .or_insert_with(|| (process.name.clone(), 0, 0));
+            if entry.0.starts_with("pid:") && !process.name.starts_with("pid:") {
+                entry.0 = process.name.clone();
             }
+            entry.1 = entry.1.saturating_add(process.bytes);
+        }
+    }
+    for process in readers {
+        if !process.name.is_empty() && process.bytes > 0 {
+            let entry = merged
+                .entry(process.pid)
+                .or_insert_with(|| (process.name.clone(), 0, 0));
+            if entry.0.starts_with("pid:") && !process.name.starts_with("pid:") {
+                entry.0 = process.name.clone();
+            }
+            entry.2 = entry.2.saturating_add(process.bytes);
+        }
+    }
+    merged
+        .into_iter()
+        .filter_map(|(pid, (name, write_bytes, read_bytes))| {
+            (write_bytes > 0 || read_bytes > 0).then_some(ProcessIo {
+                name,
+                pid,
+                write_bps: write_bytes as f64 / elapsed_sec,
+                read_bps: read_bytes as f64 / elapsed_sec,
+            })
         })
         .collect()
+}
+
+fn etw_rate_interval(elapsed: Duration) -> f64 {
+    elapsed.as_secs_f64().max(0.2)
 }
 
 #[cfg(windows)]
@@ -605,12 +634,15 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             Response::ok_status(g.status.clone())
         }
         Request::Rank => Response::ok_rank(g.rank.snapshot()),
+        Request::RankWindow { window_sec } => {
+            Response::ok_rank(g.rank.snapshot_recent(window_sec))
+        }
         Request::RankReset => match g.rank.reset() {
             Ok(()) => Response::ok_msg("rank cleared"),
             Err(e) => Response::err(e.to_string()),
         },
         Request::GetConfig => Response::ok_config(g.cfg.clone()),
-        Request::SaveConfig { mut config } => {
+        Request::SaveConfig { mut config } | Request::SaveConfigV2 { mut config } => {
             // Keep runtime data_dir unless user explicitly changed it to non-empty
             if config.data_dir.as_os_str().is_empty() {
                 config.data_dir = g.cfg.data_dir.clone();
@@ -860,8 +892,14 @@ fn main() -> Result<()> {
         &log_path,
         "main",
         &format!(
-            "ACDF daemon started persist={} codex_notify={} etw_disk={} guardian={} ipc={}",
-            cfg.persist_stats, cfg.codex_notify, cfg.etw_disk, cfg.codex_hook_enabled, IPC_ADDR
+            "ACDF daemon started persist={} codex_notify={} etw_disk={} guardian={} full_disk_read_alert={} app_read_threshold_mib={:.1} ipc={}",
+            cfg.persist_stats,
+            cfg.codex_notify,
+            cfg.etw_disk,
+            cfg.codex_hook_enabled,
+            cfg.full_disk_read_alert,
+            cfg.app_read_bytes_threshold as f64 / (1024.0 * 1024.0),
+            IPC_ADDR
         ),
     );
     let etw_enabled = cfg.etw_disk;
@@ -908,7 +946,8 @@ fn main() -> Result<()> {
     let mut last_sample_tick = Instant::now();
     let mut etw_last_events = etw.as_ref().map(|probe| probe.events_total()).unwrap_or(0);
     let mut etw_last_progress = Instant::now();
-    let mut etw_last_restart = Instant::now() - ETW_INITIAL_RETRY_INTERVAL;
+    let now = Instant::now();
+    let mut etw_last_restart = now.checked_sub(ETW_INITIAL_RETRY_INTERVAL).unwrap_or(now);
     let mut etw_retry_interval = ETW_INITIAL_RETRY_INTERVAL;
 
     info!("sampling loop");
@@ -945,7 +984,10 @@ fn main() -> Result<()> {
         // Keep a wider PDH candidate set for conservative fallback attribution.
         match sampler.tick(RANK_PROCESS_LIMIT) {
             Ok((snap, pdh_w, pdh_r)) => {
-                let elapsed_sec = last_sample_tick.elapsed().as_secs_f64().clamp(0.2, 3.0);
+                // ETW counters accumulate until drained. Capping this interval
+                // after a slow/failed PDH tick inflates per-app rates and can
+                // create false threshold crossings.
+                let elapsed_sec = etw_rate_interval(last_sample_tick.elapsed());
                 last_sample_tick = Instant::now();
 
                 let startup_result = if let Some(rx) = etw_start_rx.as_ref() {
@@ -1002,7 +1044,8 @@ fn main() -> Result<()> {
                     }
                     etw_start_error = None;
                     etw_retry_interval = ETW_INITIAL_RETRY_INTERVAL;
-                    etw_last_restart = Instant::now() - ETW_INITIAL_RETRY_INTERVAL;
+                    let now = Instant::now();
+                    etw_last_restart = now.checked_sub(ETW_INITIAL_RETRY_INTERVAL).unwrap_or(now);
                 } else {
                     let etw_stalled = etw.as_ref().map(|probe| probe.is_alive()).unwrap_or(false)
                         && disk_busy
@@ -1042,10 +1085,20 @@ fn main() -> Result<()> {
                     .map(|probe| probe.take_delta());
                 let process_io_exact = etw_delta.is_some();
                 let (alert_w, alert_r) = if let Some(delta) = etw_delta.as_ref() {
-                    (
-                        etw_process_rates(&delta.writers, elapsed_sec, true),
-                        etw_process_rates(&delta.readers, elapsed_sec, false),
-                    )
+                    let process_io = etw_process_rates(&delta.writers, &delta.readers, elapsed_sec);
+                    let mut writers = process_io
+                        .iter()
+                        .filter(|p| p.write_bps > 0.0)
+                        .cloned()
+                        .collect::<Vec<ProcessIo>>();
+                    let mut readers = process_io
+                        .iter()
+                        .filter(|p| p.read_bps > 0.0)
+                        .cloned()
+                        .collect::<Vec<ProcessIo>>();
+                    writers.sort_by(|a, b| b.write_bps.total_cmp(&a.write_bps));
+                    readers.sort_by(|a, b| b.read_bps.total_cmp(&a.read_bps));
+                    (writers, readers)
                 } else {
                     (
                         pdh_w.iter().take(LIVE_PROCESS_LIMIT).cloned().collect(),
@@ -1367,5 +1420,31 @@ mod ipc_tests {
         candidate = current.clone();
         candidate.codex_home = PathBuf::from(r"X:\ACDF-test-home");
         assert!(validate_runtime_paths(&current, &candidate).is_err());
+    }
+
+    #[test]
+    fn etw_process_rates_merges_read_and_write_for_ratio_checks() {
+        let writers = vec![EtwProcessBytes {
+            name: "indexer".into(),
+            pid: 43,
+            bytes: 4 * 1024 * 1024,
+        }];
+        let readers = vec![EtwProcessBytes {
+            name: "indexer".into(),
+            pid: 43,
+            bytes: 20 * 1024 * 1024,
+        }];
+
+        let rates = etw_process_rates(&writers, &readers, 2.0);
+        assert_eq!(rates.len(), 1);
+        assert_eq!(rates[0].pid, 43);
+        assert_eq!(rates[0].write_bps, 2.0 * 1024.0 * 1024.0);
+        assert_eq!(rates[0].read_bps, 10.0 * 1024.0 * 1024.0);
+    }
+
+    #[test]
+    fn etw_rate_interval_keeps_real_delay_instead_of_inflating_rates() {
+        assert_eq!(etw_rate_interval(Duration::from_secs(5)), 5.0);
+        assert_eq!(etw_rate_interval(Duration::from_millis(10)), 0.2);
     }
 }

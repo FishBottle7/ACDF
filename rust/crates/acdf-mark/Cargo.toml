@@ -1,0 +1,13 @@
+[package]
+name = "acdf-mark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The ACDF mark, rasterised: window icon, tray icon and .ico assets from one definition"
+
+[dependencies]
+
+[dev-dependencies]
+# Only the asset generator needs a PNG encoder; the library itself stays
+# dependency-free so build scripts can pull it in cheaply.
+image = { version = "0.25", default-features = false, features = ["png"] }

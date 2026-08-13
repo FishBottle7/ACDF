@@ -43,6 +43,7 @@ struct Acc {
 
 impl Default for Acc {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             write_bytes: 0,
             read_bytes: 0,
@@ -50,7 +51,7 @@ impl Default for Acc {
             by_w: HashMap::new(),
             by_r: HashMap::new(),
             names: HashMap::new(),
-            last_name_refresh: Instant::now() - Duration::from_secs(60),
+            last_name_refresh: now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
         }
     }
 }
