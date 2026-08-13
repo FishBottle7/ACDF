@@ -1,0 +1,62 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        working-directory: rust
+        run: cargo build --release --locked
+
+      - name: Stage package
+        id: package
+        shell: pwsh
+        run: |
+          $stage = 'dist/ACDF'
+          New-Item -ItemType Directory -Force -Path "$stage/rust/target/release" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/assets" | Out-Null
+          # DiskWatch.psm1 is what the diskwatch:// whitelist handler imports.
+          Copy-Item Install.ps1, ACDF-Run.ps1, query.ps1, DiskWatch.psm1, LICENSE, README.md, README.zh-CN.md $stage
+          Copy-Item -Recurse lib, tools $stage
+          Copy-Item assets/icon.ico, assets/icon.png "$stage/assets"
+          foreach ($exe in 'acdf-gui', 'acdf-daemon', 'acdf', 'acdf-guardian', 'acdf-etw-verify') {
+            Copy-Item "rust/target/release/$exe.exe" "$stage/rust/target/release"
+          }
+          # Install.ps1 resolves the binaries relative to its own directory, so the
+          # archive keeps the repository layout instead of a flat bin folder.
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/*') { $env:GITHUB_REF -replace '^refs/tags/', '' } else { 'dev' }
+          $asset = "ACDF-$tag-windows-x64.zip"
+          Compress-Archive -Path $stage -DestinationPath $asset -Force
+          "asset=$asset" | Out-File $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File $env:GITHUB_OUTPUT -Append
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.asset }}
+          path: ${{ steps.package.outputs.asset }}
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.package.outputs.tag }}
+          ASSET: ${{ steps.package.outputs.asset }}
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $env:ASSET --clobber
+          } else {
+            gh release create $env:TAG $env:ASSET --title "ACDF $env:TAG" --generate-notes
+          }
