@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/built%20with-Rust-CE412B?logo=rust&logoColor=white" alt="Built with Rust">
   <img src="https://img.shields.io/badge/UI-English%20%C2%B7%20%E4%B8%AD%E6%96%87-4f46e5" alt="English and Chinese interface">
-  <a href="https://linux.do"><img src="https://img.shields.io/badge/friends-linux.do-f5a623" alt="linux.do"></a>
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/community-linux.do-f5a623" alt="linux.do"></a>
   <img src="https://img.shields.io/badge/licence-MIT-0f766e" alt="MIT licence">
 </p>
 
