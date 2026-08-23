@@ -1,5 +1,7 @@
 //! Number formatting shared across pages, so units read the same everywhere.
 
+use disk_watch_core::tr;
+
 /// Megabytes with a unit that steps up at 1 GB and loses decimals as the
 /// magnitude grows — a dashboard should never show `1234.56 MB`.
 pub fn fmt_mb(v: f64) -> String {
@@ -32,13 +34,19 @@ pub fn fmt_count(n: u64) -> String {
     out
 }
 
-/// "12 秒前" / "5 分钟前" / "2 小时前".
+/// "12 秒前" / "5 分钟前" / "2 小时前", or "12s ago" / "5 min ago" / "2 h ago".
 pub fn fmt_ago(secs: u64) -> String {
     if secs < 60 {
-        format!("{secs} 秒前")
+        tr!(format!("{secs} 秒前"), format!("{secs}s ago"))
     } else if secs < 3600 {
-        format!("{} 分钟前", secs / 60)
+        tr!(
+            format!("{} 分钟前", secs / 60),
+            format!("{} min ago", secs / 60)
+        )
     } else {
-        format!("{} 小时前", secs / 3600)
+        tr!(
+            format!("{} 小时前", secs / 3600),
+            format!("{} h ago", secs / 3600)
+        )
     }
 }

@@ -23,7 +23,10 @@ fn main() {
     let bytes = ico(ICO_SIZES, Mark::Normal);
     let size = bytes.len();
     std::fs::write(&ico_path, bytes).expect("write icon.ico");
-    println!("icon.ico  {ICO_SIZES:?} px, {size} bytes -> {}", ico_path.display());
+    println!(
+        "icon.ico  {ICO_SIZES:?} px, {size} bytes -> {}",
+        ico_path.display()
+    );
 
     let png_path = assets.join("icon.png");
     image::RgbaImage::from_raw(PNG_SIZE, PNG_SIZE, rgba(PNG_SIZE, Mark::Normal))

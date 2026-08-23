@@ -167,7 +167,7 @@ fn run() -> Result<()> {
                 "add" => {
                     let name = args
                         .next()
-                        .ok_or_else(|| anyhow::anyhow!("usage: disk-watch whitelist add NAME"))?;
+                        .ok_or_else(|| anyhow::anyhow!("usage: acdf whitelist add NAME"))?;
                     match rpc(Request::WhitelistAdd { name: name.clone() }) {
                         Ok(r) => print_resp(&r)?,
                         Err(_) => {
@@ -180,9 +180,9 @@ fn run() -> Result<()> {
                     }
                 }
                 "remove" => {
-                    let name = args.next().ok_or_else(|| {
-                        anyhow::anyhow!("usage: disk-watch whitelist remove NAME")
-                    })?;
+                    let name = args
+                        .next()
+                        .ok_or_else(|| anyhow::anyhow!("usage: acdf whitelist remove NAME"))?;
                     match rpc(Request::WhitelistRemove { name: name.clone() }) {
                         Ok(r) => print_resp(&r)?,
                         Err(_) => {
@@ -225,7 +225,7 @@ fn run() -> Result<()> {
                  ping | status | reload-config\n\
                  guardian on|off|status\n\
                  whitelist list|add NAME|remove NAME|reload\n\n\
-                 Daemon: disk-watch-daemon (IPC {IPC_ADDR})\n\
+                 Daemon: acdf-daemon (IPC {IPC_ADDR})\n\
                   No process kill. No codex hard shield."
             );
         }

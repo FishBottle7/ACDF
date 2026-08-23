@@ -1,7 +1,7 @@
 //! ACDF GUI — a light, minimal monitoring console for the ACDF daemon.
 //!
 //! Layout: a navigation rail on the left, one page at a time on the right.
-//! Closing the window hides to the notification area; only the tray's 退出
+//! Closing the window hides to the notification area; only Quit in the tray
 //! actually terminates the process.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -15,7 +15,7 @@ mod theme;
 mod tray;
 mod ui;
 
-use disk_watch_core::{Config, APP_NAME};
+use disk_watch_core::{i18n, Config, APP_NAME};
 use eframe::egui;
 
 use app::App;
@@ -45,9 +45,11 @@ fn run_gui(tray: Option<TrayController>) -> eframe::Result<()> {
         APP_NAME,
         opts,
         Box::new(move |cc| {
+            let app = App::new(&cc.egui_ctx, tray);
+            // Fonts follow the language App::new just applied.
             theme::setup_fonts(&cc.egui_ctx);
             theme::apply_theme(&cc.egui_ctx);
-            Ok(Box::new(App::new(&cc.egui_ctx, tray)))
+            Ok(Box::new(app))
         }),
     )
 }
@@ -69,6 +71,9 @@ fn main() -> eframe::Result<()> {
 
     if start_hidden {
         let cfg = Config::load().unwrap_or_default();
+        // The tray menu exists before any window does, so the language has to
+        // be in place already.
+        i18n::set_lang(cfg.language);
         let tray = TrayController::new(None, cfg.silent_mode);
         if tray.available() {
             tray.start_external_show_listener();

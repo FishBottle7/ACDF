@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use crate::theme::{self as t, motion, size};
 use crate::ui::widgets::{self, Tone};
+use disk_watch_core::tr;
 
 pub const RAIL_W: f32 = 176.0;
 const ITEM_H: f32 = 34.0;
@@ -151,9 +152,12 @@ pub fn nav_rail(
                 ui.add_space(14.0);
                 widgets::pill_hint(
                     ui,
-                    "静默模式",
+                    tr!("静默模式", "Silent mode"),
                     Tone::Warn,
-                    "继续采集、排行与记录，但不发送任何系统通知。托盘菜单可随时切换。",
+                    tr!(
+                        "继续采集、排行与记录，但不发送任何系统通知。托盘菜单可随时切换。",
+                        "Keeps measuring, ranking and recording, but sends no system notification. The tray menu toggles it at any time."
+                    ),
                 );
             });
             ui.add_space(8.0);
@@ -164,16 +168,16 @@ pub fn nav_rail(
             widgets::status_dot(ui, online);
             ui.label(
                 egui::RichText::new(if online {
-                    "监控在线"
+                    tr!("监控在线", "Monitor online")
                 } else {
-                    "监控离线"
+                    tr!("监控离线", "Monitor offline")
                 })
                 .size(size::MICRO)
                 .color(if online { t::OK } else { t::INK_3 }),
             );
             if let Some(m) = uptime_min {
                 ui.label(
-                    egui::RichText::new(format!("· {m} 分钟"))
+                    egui::RichText::new(tr!(format!("· {m} 分钟"), format!("· {m} min")))
                         .size(size::MICRO)
                         .color(t::INK_4),
                 );
@@ -238,7 +242,7 @@ pub fn transition<R>(ui: &mut Ui, since: Instant, add: impl FnOnce(&mut Ui) -> R
 }
 
 /// Bottom-right transient message. Slides in, holds, fades out — so a note like
-/// "设置已保存" no longer has to live permanently in the chrome.
+/// "Settings saved" no longer has to live permanently in the chrome.
 pub fn toast(ctx: &egui::Context, text: &str, since: Instant, tone: Tone) {
     const IN: f32 = 0.18;
     const HOLD: f32 = 5.0;
@@ -256,7 +260,9 @@ pub fn toast(ctx: &egui::Context, text: &str, since: Instant, tone: Tone) {
     };
     let a = (a.clamp(0.0, 1.0)).powf(0.85);
     let rise = (1.0 - a) * 10.0;
-    ctx.request_repaint();
+    if e < IN || e >= IN + HOLD {
+        ctx.request_repaint();
+    }
 
     let c = tone.color();
     egui::Area::new(egui::Id::new("acdf_toast"))

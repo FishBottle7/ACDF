@@ -7,17 +7,18 @@ use crate::ipc::rpc;
 use crate::theme::{self as t, motion, size};
 use crate::ui::shell;
 use crate::ui::widgets::{self, Btn, Tone};
-use disk_watch_core::Request;
+use disk_watch_core::{tr, Request};
 
 impl App {
     pub(crate) fn page_whitelist(&mut self, ui: &mut Ui) {
         let (title, sub) = crate::app::Tab::Whitelist.heading();
         let mut sync = false;
         shell::page_header(ui, title, sub, |ui| {
-            if widgets::button(ui, "同步", Btn::Secondary)
-                .on_hover_text(
+            if widgets::button(ui, tr!("同步", "Sync"), Btn::Secondary)
+                .on_hover_text(tr!(
                     "让 daemon 重新读取 whitelist.txt，用于在外部编辑该文件之后立即生效。",
-                )
+                    "Makes the daemon re-read whitelist.txt, so an external edit takes effect at once."
+                ))
                 .clicked()
             {
                 sync = true;
@@ -26,7 +27,10 @@ impl App {
         if sync {
             let _ = rpc(Request::ReloadWhitelist);
             self.force_status_refresh();
-            self.say_ok("已请求 daemon 重载白名单");
+            self.say_ok(tr!(
+                "已请求 daemon 重载白名单",
+                "Asked the daemon to reload the whitelist"
+            ));
         }
 
         let mut add = false;
@@ -38,13 +42,16 @@ impl App {
                 let resp = ui.add_sized(
                     [field_w, 32.0],
                     egui::TextEdit::singleline(&mut self.wl_input)
-                        .hint_text("进程名，例如 chrome.exe")
+                        .hint_text(tr!(
+                            "进程名，例如 chrome.exe",
+                            "Process name, e.g. chrome.exe"
+                        ))
                         .margin(egui::Margin::symmetric(10, 7)),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     add = true;
                 }
-                if widgets::button_sized(ui, "添加", Btn::Primary, 84.0).clicked() {
+                if widgets::button_sized(ui, tr!("添加", "Add"), Btn::Primary, 84.0).clicked() {
                     add = true;
                 }
             });
@@ -53,11 +60,14 @@ impl App {
             let n = self.wl_input.trim().to_string();
             match rpc(Request::WhitelistAdd { name: n.clone() }) {
                 Ok(r) if r.ok => {
-                    self.say_ok(format!("已添加 {n}"));
+                    self.say_ok(tr!(format!("已添加 {n}"), format!("Added {n}")));
                     self.wl_input.clear();
                     self.force_status_refresh();
                 }
-                Ok(r) => self.say_err(r.error.unwrap_or_else(|| "添加失败".into())),
+                Ok(r) => self.say_err(
+                    r.error
+                        .unwrap_or_else(|| tr!("添加失败", "Could not add").into()),
+                ),
                 Err(e) => self.say_err(e),
             }
         }
@@ -73,16 +83,26 @@ impl App {
         let mut remove: Option<String> = None;
         widgets::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            widgets::section_with(ui, "已加白进程", "", "", |ui| {
-                if !names.is_empty() {
-                    widgets::pill(ui, &format!("{} 项", names.len()), Tone::Neutral);
-                }
-            });
+            widgets::section_with(
+                ui,
+                tr!("已加白进程", "Whitelisted processes"),
+                "",
+                "",
+                |ui| {
+                    if !names.is_empty() {
+                        let n = names.len();
+                        widgets::pill(ui, &tr!(format!("{n} 项"), format!("{n}")), Tone::Neutral);
+                    }
+                },
+            );
             if names.is_empty() {
                 widgets::empty_state(
                     ui,
-                    "白名单为空",
-                    "加白后该进程仍会被采集和排行，只是不再弹出通知",
+                    tr!("白名单为空", "The whitelist is empty"),
+                    tr!(
+                        "加白后该进程仍会被采集和排行，只是不再弹出通知",
+                        "A whitelisted process is still measured and ranked; it just stops notifying"
+                    ),
                     180.0,
                 );
                 return;
@@ -137,7 +157,7 @@ impl App {
                     ui.painter().text(
                         btn_rect.center(),
                         Align2::CENTER_CENTER,
-                        "移除",
+                        tr!("移除", "Remove"),
                         FontId::proportional(size::MICRO),
                         t::DANGER.gamma_multiply(alpha),
                     );
@@ -151,19 +171,25 @@ impl App {
         if let Some(n) = remove {
             match rpc(Request::WhitelistRemove { name: n.clone() }) {
                 Ok(r) if r.ok => {
-                    self.say_ok(format!("已移除 {n}"));
+                    self.say_ok(tr!(format!("已移除 {n}"), format!("Removed {n}")));
                     self.force_status_refresh();
                 }
-                Ok(r) => self.say_err(r.error.unwrap_or_else(|| "移除失败".into())),
+                Ok(r) => self.say_err(
+                    r.error
+                        .unwrap_or_else(|| tr!("移除失败", "Could not remove").into()),
+                ),
                 Err(e) => self.say_err(e),
             }
         }
 
         ui.add_space(12.0);
         ui.add(egui::Label::new(
-            RichText::new("白名单只抑制通知，不影响采样、图表和累计排行。")
-                .size(size::MICRO)
-                .color(t::INK_4),
+            RichText::new(tr!(
+                "白名单只抑制通知，不影响采样、图表和累计排行。",
+                "The whitelist only suppresses notifications; sampling, charts and ranking are untouched."
+            ))
+            .size(size::MICRO)
+            .color(t::INK_4),
         ));
     }
 }

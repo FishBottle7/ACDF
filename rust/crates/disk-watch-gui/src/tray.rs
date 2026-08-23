@@ -1,21 +1,35 @@
 //! Notification-area icon, its menu, the single-instance guard, and the
 //! message pump used by `--tray` startup before any window exists.
 
-use disk_watch_core::APP_NAME;
+use disk_watch_core::{tr, APP_NAME};
 use eframe::egui;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::ipc::persist_silent_mode;
 
-#[derive(Debug, Clone, Copy)]
+// WM_APP messages are private to the process and must stay in 0x8000..=0xBFFF.
+// The old 0x8000 + 0x4ACD value landed in the registered-message range.
+const TRAY_WAKE_MESSAGE: u32 = 0x8000 + 0x04AC;
+const HIDDEN_REPAINT_DRAIN_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
+/// How long after a Show request the watchdog waits before checking that the
+/// window really became visible. Must outlast a normal cold-start first paint
+/// (sub-second) so a healthy startup is never second-guessed.
+const SHOW_WATCHDOG_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
 pub enum TrayCommand {
     Show,
     ToggleSilent,
+    SilentPersisted {
+        desired: bool,
+        result: Result<(), String>,
+    },
     Quit,
 }
 
@@ -24,6 +38,12 @@ pub enum TrayCommand {
 pub struct TrayWake {
     thread_id: u32,
     ctx: Mutex<Option<egui::Context>>,
+    /// Native handle of the main eframe window; 0 until it exists. Kept from
+    /// creation onward so every Show can force native visibility even before
+    /// egui has painted its first frame.
+    hwnd: AtomicIsize,
+    window_hidden: AtomicBool,
+    repaint_tx: Sender<Option<Instant>>,
 }
 
 impl TrayWake {
@@ -40,10 +60,16 @@ impl TrayWake {
         };
         #[cfg(not(windows))]
         let thread_id = 0;
-        Arc::new(Self {
+        let (repaint_tx, repaint_rx) = mpsc::channel();
+        let wake = Arc::new(Self {
             thread_id,
             ctx: Mutex::new(None),
-        })
+            hwnd: AtomicIsize::new(0),
+            window_hidden: AtomicBool::new(false),
+            repaint_tx,
+        });
+        start_visible_repaint_scheduler(Arc::downgrade(&wake), repaint_rx);
+        wake
     }
 
     pub fn attach_context(&self, ctx: &egui::Context) {
@@ -52,14 +78,31 @@ impl TrayWake {
         }
     }
 
-    fn wake(&self) {
+    /// Pin the real main-window HWND as soon as eframe has created it. The app
+    /// creator runs after window creation, so calling this once from there is
+    /// enough; later shows then never depend on enumeration.
+    pub fn attach_native_window(&self) {
+        #[cfg(windows)]
+        if self.hwnd.load(Ordering::Acquire) == 0 {
+            if let Some(window) = existing_window() {
+                self.hwnd.store(window.0 as isize, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn wake(&self) {
         #[cfg(windows)]
         unsafe {
             use windows::Win32::Foundation::{LPARAM, WPARAM};
             use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
             // WM_APP is intentionally used so the wake-up cannot collide with
             // ordinary keyboard/mouse messages consumed by winit.
-            let _ = PostThreadMessageW(self.thread_id, 0x8000 + 0x4ACD, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(self.thread_id, TRAY_WAKE_MESSAGE, WPARAM(0), LPARAM(0));
+        }
+        if self.window_hidden.load(Ordering::Acquire) {
+            #[cfg(windows)]
+            post_hidden_window_redraw(self.hwnd.load(Ordering::Acquire));
+            return;
         }
         if let Ok(slot) = self.ctx.lock() {
             if let Some(ctx) = slot.as_ref() {
@@ -68,11 +111,113 @@ impl TrayWake {
         }
     }
 
-    fn show(&self) {
+    fn show(self: &Arc<Self>) {
         #[cfg(windows)]
-        restore_existing_window();
+        restore_window(self.hwnd.load(Ordering::Acquire));
+        self.window_hidden.store(false, Ordering::Release);
         self.wake();
+        self.arm_show_watchdog();
     }
+
+    /// eframe only makes the window visible after its first painted frame
+    /// (`with_visible(false)` + `set_visible(true)` in post_rendering). Under a
+    /// busy logon that first paint can stall, leaving an invisible window and a
+    /// process that ignores every further egui-side wake — the "Show does
+    /// nothing until the next icon click" hang. This watchdog re-checks shortly
+    /// after every Show request and forces visibility natively, independent of
+    /// anything egui is doing. A healthy startup turns it into a cheap no-op.
+    fn arm_show_watchdog(self: &Arc<Self>) {
+        let wake = Arc::clone(self);
+        thread::spawn(move || {
+            thread::sleep(SHOW_WATCHDOG_DELAY);
+            wake.ensure_visible();
+        });
+    }
+
+    fn ensure_visible(&self) {
+        // Hidden again on purpose since the Show request? Stay out of the way.
+        if self.window_hidden.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+            let raw = self.hwnd.load(Ordering::Acquire);
+            let target = if raw == 0 {
+                existing_window()
+            } else {
+                Some(HWND(raw as *mut std::ffi::c_void))
+            };
+            if let Some(window) = target {
+                let alive = unsafe { IsWindow(Some(window)) }.as_bool();
+                let visible = unsafe { IsWindowVisible(window) }.as_bool();
+                if alive && !visible {
+                    restore_window_raw(window);
+                }
+            }
+        }
+    }
+
+    fn hide(self: &Arc<Self>, hwnd: isize) {
+        self.hwnd.store(hwnd, Ordering::Release);
+        self.window_hidden.store(true, Ordering::Release);
+        let _ = self.repaint_tx.send(None);
+        let wake = Arc::clone(self);
+        thread::spawn(move || {
+            let started = Instant::now();
+            for delay in HIDDEN_REPAINT_DRAIN_DELAYS {
+                thread::sleep(delay.saturating_sub(started.elapsed()));
+                if !wake.window_hidden.load(Ordering::Acquire) {
+                    return;
+                }
+                // The close event can leave immediate eframe repaint messages
+                // queued after the HWND is hidden. These bounded native paints
+                // drain them and let eframe return to ControlFlow::Wait.
+                wake.wake();
+            }
+        });
+    }
+
+    pub fn schedule_visible_repaint(&self, delay: Duration) {
+        if !self.window_hidden.load(Ordering::Acquire) {
+            let _ = self.repaint_tx.send(Some(Instant::now() + delay));
+        }
+    }
+}
+
+fn start_visible_repaint_scheduler(wake: std::sync::Weak<TrayWake>, rx: Receiver<Option<Instant>>) {
+    thread::spawn(move || {
+        let mut deadline: Option<Instant> = None;
+        loop {
+            let received = match deadline {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    match rx.recv_timeout(wait) {
+                        Ok(next) => Some(next),
+                        Err(RecvTimeoutError::Timeout) => {
+                            deadline = None;
+                            let Some(wake) = wake.upgrade() else {
+                                return;
+                            };
+                            if !wake.window_hidden.load(Ordering::Acquire) {
+                                wake.wake();
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                None => match rx.recv() {
+                    Ok(next) => Some(next),
+                    Err(_) => return,
+                },
+            };
+            if let Some(next) = received {
+                deadline = next;
+            }
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -122,24 +267,58 @@ fn existing_window() -> Option<windows::Win32::Foundation::HWND> {
 }
 
 #[cfg(windows)]
-fn restore_existing_window() {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+fn restore_window(raw: isize) {
+    let window = if raw == 0 {
+        existing_window()
+    } else {
+        Some(windows::Win32::Foundation::HWND(
+            raw as *mut std::ffi::c_void,
+        ))
     };
-    if let Some(window) = existing_window() {
-        unsafe {
-            let _ = ShowWindowAsync(window, SW_RESTORE);
-            let _ = SetForegroundWindow(window);
-        }
+    if let Some(window) = window {
+        restore_window_raw(window);
     }
 }
 
 #[cfg(windows)]
-fn hide_existing_window() {
+fn restore_window_raw(window: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+    };
+    unsafe {
+        let _ = ShowWindowAsync(window, SW_RESTORE);
+        let _ = SetForegroundWindow(window);
+    }
+}
+
+#[cfg(windows)]
+fn hide_window(window: windows::Win32::Foundation::HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
-    if let Some(window) = existing_window() {
+    unsafe {
+        let _ = ShowWindowAsync(window, SW_HIDE);
+    }
+}
+
+#[cfg(windows)]
+fn post_hidden_window_redraw(raw: isize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
+    let window = if raw == 0 {
+        existing_window()
+    } else {
+        Some(windows::Win32::Foundation::HWND(
+            raw as *mut std::ffi::c_void,
+        ))
+    };
+    if let Some(window) = window {
+        // eframe's repaint event first switches winit to ControlFlow::Poll and
+        // then asks for WM_PAINT. An invisible HWND may never receive that
+        // generated paint, leaving Poll latched. Posting the one paint we need
+        // runs App::update without installing an eframe repaint deadline.
         unsafe {
-            let _ = ShowWindowAsync(window, SW_HIDE);
+            if let Err(error) = PostMessageW(Some(window), WM_PAINT, WPARAM(0), LPARAM(0)) {
+                eprintln!("ACDF hidden-window wake failed: {error}");
+            }
         }
     }
 }
@@ -147,24 +326,50 @@ fn hide_existing_window() {
 pub struct TrayController {
     #[allow(dead_code)]
     tray: Option<TrayIcon>,
-    #[allow(dead_code)]
     tray_show: MenuItem,
     pub tray_silent: CheckMenuItem,
-    #[allow(dead_code)]
     tray_quit: MenuItem,
     pub events: Receiver<TrayCommand>,
     tx: Sender<TrayCommand>,
     pub wake: Arc<TrayWake>,
+    silent_pending: Arc<Mutex<Option<bool>>>,
+}
+
+fn menu_show_label() -> &'static str {
+    tr!("显示 ACDF", "Show ACDF")
+}
+
+fn menu_silent_label() -> &'static str {
+    tr!("静默模式", "Silent mode")
+}
+
+fn menu_quit_label() -> &'static str {
+    tr!("退出", "Quit")
+}
+
+fn tray_tooltip(silent: bool) -> &'static str {
+    if silent {
+        tr!("ACDF · 静默模式", "ACDF · silent mode")
+    } else {
+        APP_NAME
+    }
 }
 
 impl TrayController {
     pub fn new(ctx: Option<&egui::Context>, silent_mode: bool) -> Self {
-        let tray_show = MenuItem::new("显示 ACDF", true, None);
-        let tray_silent = CheckMenuItem::new("静默模式", true, silent_mode, None);
-        let tray_quit = MenuItem::new("退出", true, None);
-        let tray = build_tray(&tray_show, &tray_silent, &tray_quit, silent_mode).ok();
+        let tray_show = MenuItem::new(menu_show_label(), true, None);
+        let tray_silent = CheckMenuItem::new(menu_silent_label(), true, silent_mode, None);
+        let tray_quit = MenuItem::new(menu_quit_label(), true, None);
+        let tray = match build_tray(&tray_show, &tray_silent, &tray_quit, silent_mode) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                eprintln!("ACDF tray initialization failed: {error}");
+                None
+            }
+        };
         let (tx, events) = mpsc::channel();
         let wake = TrayWake::new();
+        let silent_pending = Arc::new(Mutex::new(None));
         if let Some(ctx) = ctx {
             wake.attach_context(ctx);
         }
@@ -185,8 +390,9 @@ impl TrayController {
                 None
             };
             if let Some(command) = command {
+                let show = matches!(&command, TrayCommand::Show);
                 let _ = menu_tx.send(command);
-                if matches!(command, TrayCommand::Show) {
+                if show {
                     menu_wake.show();
                 } else {
                     menu_wake.wake();
@@ -196,15 +402,16 @@ impl TrayController {
 
         let icon_tx = tx.clone();
         let icon_wake = Arc::clone(&wake);
+        let icon_id = tray.as_ref().map(|tray| tray.id().clone());
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            if icon_id.as_ref() != Some(event.id()) {
+                return;
+            }
             let show = matches!(
                 event,
                 TrayIconEvent::Click {
                     button: tray_icon::MouseButton::Left,
                     button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                } | TrayIconEvent::DoubleClick {
-                    button: tray_icon::MouseButton::Left,
                     ..
                 }
             );
@@ -222,11 +429,19 @@ impl TrayController {
             events,
             tx,
             wake,
+            silent_pending,
         }
     }
 
     pub fn start_external_show_listener(&self) {
         start_external_show_listener(self.tx.clone(), Arc::clone(&self.wake));
+    }
+
+    /// Remember the real main-window HWND once eframe has created it, so every
+    /// later Show can force native visibility even while egui has not painted
+    /// its first frame yet.
+    pub fn attach_native_window(&self) {
+        self.wake.attach_native_window();
     }
 
     pub fn available(&self) -> bool {
@@ -235,23 +450,84 @@ impl TrayController {
 
     pub fn hide_window(&self) {
         #[cfg(windows)]
-        hide_existing_window();
+        {
+            let window = existing_window();
+            let raw = window.map(|window| window.0 as isize).unwrap_or(0);
+            self.wake.hide(raw);
+            if let Some(window) = window {
+                hide_window(window);
+            }
+        }
+        #[cfg(not(windows))]
+        self.wake.hide(0);
+    }
+
+    pub fn schedule_visible_repaint(&self, delay: Duration) {
+        self.wake.schedule_visible_repaint(delay);
     }
 
     /// Reflect silent mode in the menu check mark and in the icon itself — the
     /// icon is the only cue visible without opening the menu.
+    ///
+    /// The menu labels are re-applied here too: the language can change while
+    /// the tray already exists, and this runs on every language switch.
     pub fn set_silent(&self, silent: bool) {
+        self.tray_show.set_text(menu_show_label());
+        self.tray_silent.set_text(menu_silent_label());
+        self.tray_quit.set_text(menu_quit_label());
         self.tray_silent.set_checked(silent);
         if let Some(tray) = &self.tray {
-            let _ = tray.set_tooltip(Some(if silent {
-                "ACDF · 静默模式"
-            } else {
-                APP_NAME
-            }));
+            if let Err(error) = tray.set_tooltip(Some(tray_tooltip(silent))) {
+                eprintln!("ACDF tray tooltip update failed: {error}");
+            }
             if let Some(icon) = make_tray_icon(silent) {
-                let _ = tray.set_icon(Some(icon));
+                if let Err(error) = tray.set_icon(Some(icon)) {
+                    eprintln!("ACDF tray icon update failed: {error}");
+                }
             }
         }
+    }
+
+    pub fn set_silent_enabled(&self, enabled: bool) {
+        self.tray_silent.set_enabled(enabled);
+    }
+
+    pub fn pending_silent(&self) -> Option<bool> {
+        self.silent_pending.lock().ok().and_then(|pending| *pending)
+    }
+
+    pub fn begin_silent_persist(&self, desired: bool) {
+        let Ok(mut pending) = self.silent_pending.lock() else {
+            self.set_silent(!desired);
+            self.set_silent_enabled(true);
+            return;
+        };
+        if let Some(pending) = *pending {
+            self.set_silent(pending);
+            return;
+        }
+        *pending = Some(desired);
+        drop(pending);
+
+        self.set_silent(desired);
+        self.set_silent_enabled(false);
+        let tx = self.tx.clone();
+        let wake = Arc::clone(&self.wake);
+        thread::spawn(move || {
+            let result = persist_silent_mode(desired).map(|_| ());
+            let _ = tx.send(TrayCommand::SilentPersisted { desired, result });
+            wake.wake();
+        });
+    }
+
+    pub fn finish_silent_persist(&self, desired: bool, succeeded: bool) {
+        if let Ok(mut pending) = self.silent_pending.lock() {
+            if *pending == Some(desired) {
+                *pending = None;
+            }
+        }
+        self.set_silent_enabled(true);
+        self.set_silent(if succeeded { desired } else { !desired });
     }
 }
 
@@ -405,19 +681,14 @@ fn build_tray(
     let _ = menu.append(silent);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(quit);
-    let mut builder = TrayIconBuilder::new()
+    let icon = make_tray_icon(silent_mode).ok_or_else(|| "invalid tray icon data".to_string())?;
+    let builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip(if silent_mode {
-            "ACDF · 静默模式"
-        } else {
-            APP_NAME
-        })
+        .with_tooltip(tray_tooltip(silent_mode))
         .with_title(APP_NAME);
-    if let Some(icon) = make_tray_icon(silent_mode) {
-        builder = builder.with_icon(icon);
-    }
     builder
+        .with_icon(icon)
         .build()
         .map_err(|error| format!("notification-area icon: {error}"))
 }
@@ -437,10 +708,10 @@ pub fn run_tray_bootstrap(tray: TrayController) -> Option<TrayController> {
                 Ok(TrayCommand::Quit) => return None,
                 Ok(TrayCommand::ToggleSilent) => {
                     let desired = tray.tray_silent.is_checked();
-                    match persist_silent_mode(desired) {
-                        Ok(_) => tray.set_silent(desired),
-                        Err(_) => tray.set_silent(!desired),
-                    }
+                    tray.begin_silent_persist(desired);
+                }
+                Ok(TrayCommand::SilentPersisted { desired, result }) => {
+                    tray.finish_silent_persist(desired, result.is_ok());
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Some(tray),
@@ -465,5 +736,31 @@ pub fn run_tray_bootstrap(tray: TrayController) -> Option<TrayController> {
         }
         #[cfg(not(windows))]
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HIDDEN_REPAINT_DRAIN_DELAYS, SHOW_WATCHDOG_DELAY, TRAY_WAKE_MESSAGE};
+    use std::time::Duration;
+
+    #[test]
+    fn wake_message_stays_in_wm_app_range() {
+        assert!((0x8000..=0xBFFF).contains(&TRAY_WAKE_MESSAGE));
+    }
+
+    #[test]
+    fn hidden_repaint_drain_is_bounded() {
+        assert_eq!(HIDDEN_REPAINT_DRAIN_DELAYS.len(), 2);
+        assert!(HIDDEN_REPAINT_DRAIN_DELAYS.windows(2).all(|w| w[0] < w[1]));
+        assert!(HIDDEN_REPAINT_DRAIN_DELAYS[1] <= std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn show_watchdog_outlives_a_normal_first_paint() {
+        // A cold start paints in well under a second; the watchdog must not
+        // second-guess a healthy startup, only a stalled one.
+        assert!(SHOW_WATCHDOG_DELAY >= Duration::from_secs(2));
+        assert!(SHOW_WATCHDOG_DELAY <= Duration::from_secs(5));
     }
 }

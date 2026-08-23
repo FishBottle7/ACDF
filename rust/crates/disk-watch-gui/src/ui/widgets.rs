@@ -17,6 +17,7 @@ use eframe::egui::{
 use std::sync::Arc;
 
 use crate::theme::{self as t, motion, size};
+use disk_watch_core::tr;
 
 // ── shared helpers ──────────────────────────────────────────────────────────
 
@@ -250,7 +251,7 @@ pub fn bullet(ui: &mut Ui, text: &str) {
 
 // ── badges ──────────────────────────────────────────────────────────────────
 
-/// Tinted capsule. Replaces sentences like "ETW 运行中 · 事件 1234".
+/// Tinted capsule. Replaces sentences like "ETW running · 1234 events".
 pub fn pill(ui: &mut Ui, text: &str, tone: Tone) -> Response {
     let c = tone.color();
     let w = text_w(ui, text, size::MICRO) + 18.0;
@@ -281,21 +282,14 @@ pub fn pill_hint(ui: &mut Ui, text: &str, tone: Tone, explain: &str) {
     }
 }
 
-/// Connection indicator. The halo breathes only while genuinely connected, so
-/// motion here carries information rather than decoration.
+/// Connection indicator. Keep this static: a perpetual animation forces the
+/// entire native window to repaint even after it has been hidden to the tray.
 pub fn status_dot(ui: &mut Ui, online: bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
     let c = if online { t::OK } else { t::INK_4 };
     if online {
-        let phase = ui.input(|i| i.time) as f32;
-        let pulse = 0.5 + 0.5 * (phase * 2.0).sin();
-        ui.painter().circle_filled(
-            rect.center(),
-            3.5 + 3.0 * pulse,
-            c.gamma_multiply(0.16 * (1.0 - pulse * 0.5)),
-        );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(50));
+        ui.painter()
+            .circle_filled(rect.center(), 6.0, c.gamma_multiply(0.12));
     }
     ui.painter().circle_filled(rect.center(), 3.5, c);
 }
@@ -689,7 +683,7 @@ pub fn path_row(ui: &mut Ui, label: &str, path: &str) {
     ui.painter().text(
         egui::pos2(rect.right(), rect.center().y),
         Align2::RIGHT_CENTER,
-        "复制",
+        tr!("复制", "Copy"),
         font(size::MICRO),
         t::mix(Color32::TRANSPARENT, t::ACCENT, hov),
     );

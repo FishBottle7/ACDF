@@ -1,6 +1,6 @@
 //! Line-delimited JSON RPC against the daemon on `127.0.0.1:17865`.
 
-use disk_watch_core::{read_ipc_line, Config, Request, Response, IPC_ADDR};
+use disk_watch_core::{read_ipc_line, tr, Config, Request, Response, IPC_ADDR};
 use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -47,10 +47,14 @@ pub fn persist_silent_mode(enabled: bool) -> Result<Config, String> {
         config: cfg.clone(),
     }) {
         Ok(response) if response.ok => Ok(cfg),
-        Ok(response) => Err(response.error.unwrap_or_else(|| "保存静默模式失败".into())),
-        Err(_) => cfg
-            .save()
-            .map(|_| cfg)
-            .map_err(|e| format!("保存静默模式失败: {e}")),
+        Ok(response) => Err(response
+            .error
+            .unwrap_or_else(|| tr!("保存静默模式失败", "Could not save silent mode").into())),
+        Err(_) => cfg.save().map(|_| cfg).map_err(|e| {
+            tr!(
+                format!("保存静默模式失败: {e}"),
+                format!("Could not save silent mode: {e}")
+            )
+        }),
     }
 }

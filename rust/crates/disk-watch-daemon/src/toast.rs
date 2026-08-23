@@ -1,8 +1,9 @@
 //! Native WinRT toast under AUMID "ACDF.App" so Action Center shows **ACDF**, not PowerShell.
-//! No AppLogo. The only action is 加白 (by process name).
+//! No AppLogo. The only action is whitelisting (by process name).
 
 #![cfg(windows)]
 
+use disk_watch_core::tr;
 use std::sync::Once;
 use tracing::warn;
 use windows::core::HSTRING;
@@ -68,7 +69,7 @@ fn sanitize_proc_name(proc: &str) -> String {
 }
 
 /// Show toast: left-aligned text (no logo).
-/// - whitelist: process names → 加白 buttons
+/// - whitelist: process names → whitelist buttons
 fn build_xml(title: &str, body: &str, whitelist: &[String]) -> String {
     let title = xml_escape(title);
     let mut lines: Vec<String> = body
@@ -88,8 +89,9 @@ fn build_xml(title: &str, body: &str, whitelist: &[String]) -> String {
         let safe = sanitize_proc_name(proc);
         if !safe.is_empty() {
             let arg = format!("diskwatch://whitelist?proc={safe}");
+            let content = tr!(format!("加白：{safe}"), format!("Whitelist {safe}"));
             actions.push_str(&format!(
-                r#"<action content="加白：{safe}" arguments="{arg}" activationType="protocol"/>"#
+                r#"<action content="{content}" arguments="{arg}" activationType="protocol"/>"#
             ));
         }
     }
@@ -147,6 +149,7 @@ pub fn show(title: &str, body: &str, whitelist: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use disk_watch_core::i18n::{self, Lang};
 
     #[test]
     fn protocol_action_produces_valid_toast_xml() {
@@ -158,6 +161,19 @@ mod tests {
         let doc = XmlDocument::new().unwrap();
         doc.LoadXml(&HSTRING::from(xml)).unwrap();
         ToastNotification::CreateToastNotification(&doc).unwrap();
+    }
+
+    #[test]
+    fn whitelist_action_label_follows_the_selected_language() {
+        let english = i18n::with_lang(Lang::En, || {
+            build_xml("Disk write burst", "rustc(43)=42.0MB/s", &["rustc".into()])
+        });
+        assert!(english.contains("Whitelist rustc"));
+
+        let chinese = i18n::with_lang(Lang::Zh, || {
+            build_xml("单应用扫盘", "rustc(43)=42.0MB/s", &["rustc".into()])
+        });
+        assert!(chinese.contains("加白：rustc"));
     }
 }
 

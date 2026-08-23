@@ -9,11 +9,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let icon = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"))
-        .join("acdf.ico");
-    if let Err(error) =
-        std::fs::write(&icon, acdf_mark::ico(acdf_mark::ICO_SIZES, acdf_mark::Mark::Normal))
-    {
+    let icon =
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("acdf.ico");
+    if let Err(error) = std::fs::write(
+        &icon,
+        acdf_mark::ico(acdf_mark::ICO_SIZES, acdf_mark::Mark::Normal),
+    ) {
         println!("cargo:warning=ACDF icon not written: {error}");
         return;
     }

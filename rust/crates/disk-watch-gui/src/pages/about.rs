@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::theme::{self as t, size};
 use crate::ui::shell;
 use crate::ui::widgets::{self, stat, Tone};
-use disk_watch_core::{Config, APP_FULL_NAME, APP_NAME, IPC_ADDR};
+use disk_watch_core::{tr, Config, APP_FULL_NAME, APP_NAME, IPC_ADDR};
 
 impl App {
     pub(crate) fn page_about(&mut self, ui: &mut Ui) {
@@ -57,40 +57,76 @@ impl App {
                     ui,
                     3,
                     &[
-                        stat("IPC 地址", IPC_ADDR),
-                        stat("采样周期", format!("{} ms", self.cfg.sample_period_ms())),
-                        stat("静默模式", if self.cfg.silent_mode { "开" } else { "关" }),
+                        stat(tr!("IPC 地址", "IPC address"), IPC_ADDR),
+                        stat(
+                            tr!("采样周期", "Sample period"),
+                            format!("{} ms", self.cfg.sample_period_ms()),
+                        ),
+                        stat(
+                            tr!("静默模式", "Silent mode"),
+                            if self.cfg.silent_mode {
+                                tr!("开", "on")
+                            } else {
+                                tr!("关", "off")
+                            },
+                        ),
                     ],
                 );
 
                 if let Some(s) = &self.status {
                     let (etw_txt, etw_tone) = if s.etw_active {
-                        (format!("运行中 · {} 事件", s.etw_events), t::OK)
+                        (
+                            tr!(
+                                format!("运行中 · {} 事件", s.etw_events),
+                                format!("running · {} events", s.etw_events)
+                            ),
+                            t::OK,
+                        )
                     } else if s.etw_disk {
                         (
-                            s.etw_error
-                                .clone()
-                                .unwrap_or_else(|| "已配置但未运行".into()),
+                            s.etw_error.clone().unwrap_or_else(|| {
+                                tr!("已配置但未运行", "configured but not running").into()
+                            }),
                             t::WARN,
                         )
                     } else {
-                        ("未启用".into(), t::INK_3)
+                        (tr!("未启用", "off").into(), t::INK_3)
                     };
                     widgets::stat_grid(
                         ui,
                         3,
                         &[
-                            stat("ETW 磁盘", etw_txt).tone(etw_tone),
-                            stat("运行时长", format!("{} 分钟", s.uptime_sec / 60)),
-                            stat("白名单", format!("{} 项", s.whitelist.len())),
+                            stat(tr!("ETW 磁盘", "ETW disk"), etw_txt).tone(etw_tone),
+                            stat(
+                                tr!("运行时长", "Uptime"),
+                                tr!(
+                                    format!("{} 分钟", s.uptime_sec / 60),
+                                    format!("{} min", s.uptime_sec / 60)
+                                ),
+                            ),
+                            stat(
+                                tr!("白名单", "Whitelist"),
+                                tr!(
+                                    format!("{} 项", s.whitelist.len()),
+                                    format!("{} entries", s.whitelist.len())
+                                ),
+                            ),
                         ],
                     );
                 }
 
                 widgets::rule(ui);
 
-                widgets::path_row(ui, "配置", &Config::path().display().to_string());
-                widgets::path_row(ui, "数据", &self.cfg.data_dir.display().to_string());
+                widgets::path_row(
+                    ui,
+                    tr!("配置", "Config"),
+                    &Config::path().display().to_string(),
+                );
+                widgets::path_row(
+                    ui,
+                    tr!("数据", "Data"),
+                    &self.cfg.data_dir.display().to_string(),
+                );
                 widgets::path_row(ui, "Codex", &self.cfg.codex_home.display().to_string());
             });
     }

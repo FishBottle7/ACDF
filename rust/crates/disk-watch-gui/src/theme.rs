@@ -5,6 +5,7 @@
 //! stay semantic (write = red, read = blue) so a chart legend is never needed
 //! twice.
 
+use disk_watch_core::i18n::{self, Lang};
 use eframe::egui::epaint::Shadow;
 use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Vec2};
 
@@ -70,7 +71,6 @@ pub mod size {
     pub const SMALL: f32 = 11.5;
     pub const MICRO: f32 = 11.0;
 }
-
 /// Animation durations, in seconds.
 pub mod motion {
     /// Hover / press feedback — must feel instantaneous.
@@ -119,30 +119,71 @@ pub fn series_color(i: usize) -> Color32 {
     SERIES[i % SERIES.len()]
 }
 
-/// Load a CJK-capable system font; ACDF ships no font asset of its own.
-pub fn setup_fonts(ctx: &egui::Context) {
-    let paths = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-    ];
-    let Some(p) = paths.iter().find(|p| std::path::Path::new(p).is_file()) else {
-        return;
-    };
-    let Ok(bytes) = std::fs::read(p) else {
-        return;
-    };
-    let mut fonts = egui::FontDefinitions::default();
+/// Register a system font under `name`, first path that exists wins.
+fn load_font(
+    fonts: &mut egui::FontDefinitions,
+    name: &'static str,
+    paths: &[&str],
+) -> Option<&'static str> {
+    let path = paths.iter().find(|p| std::path::Path::new(p).is_file())?;
+    let bytes = std::fs::read(path).ok()?;
     fonts.font_data.insert(
-        "cjk".into(),
+        name.to_owned(),
         std::sync::Arc::new(egui::FontData::from_owned(bytes)),
     );
-    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(fam)
-            .or_default()
-            .insert(0, "cjk".into());
+    Some(name)
+}
+
+/// Load system fonts; ACDF ships no font asset of its own.
+///
+/// Both families are stacks rather than swaps. A CJK face has to stay reachable
+/// in every language — process names, paths and alert text can be Chinese — but
+/// a Chinese sentence set in a latin primary with a CJK fallback sits on two
+/// baselines, so the leading face follows the language. Monospace always leads
+/// with a real fixed-pitch face: the process and rank tables align their digit
+/// columns on it, which a CJK face's proportional digits cannot do.
+pub fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let cjk = load_font(
+        &mut fonts,
+        "cjk",
+        &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+        ],
+    );
+    let latin = load_font(
+        &mut fonts,
+        "latin",
+        &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ],
+    );
+    let mono = load_font(
+        &mut fonts,
+        "mono",
+        &[
+            r"C:\Windows\Fonts\consola.ttf",
+            r"C:\Windows\Fonts\cour.ttf",
+        ],
+    );
+
+    let proportional: Vec<&'static str> = match i18n::lang() {
+        Lang::En => [latin, cjk].into_iter().flatten().collect(),
+        Lang::Zh => [cjk, latin].into_iter().flatten().collect(),
+    };
+    let monospace: Vec<&'static str> = [mono, cjk].into_iter().flatten().collect();
+
+    for (family, names) in [
+        (egui::FontFamily::Proportional, proportional),
+        (egui::FontFamily::Monospace, monospace),
+    ] {
+        let list = fonts.families.entry(family).or_default();
+        for name in names.into_iter().rev() {
+            list.insert(0, name.to_owned());
+        }
     }
     ctx.set_fonts(fonts);
 }

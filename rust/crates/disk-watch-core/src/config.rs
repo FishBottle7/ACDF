@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::data_dir;
+use crate::i18n::Lang;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -19,6 +20,9 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Interface language for the GUI and for the notifications the daemon
+    /// raises. Every process applies it at startup and on each config change.
+    pub language: Lang,
     /// Whether physical-disk aggregate writes can raise alerts. Per-app ETW
     /// write alerts are independent and remain enabled when this is false.
     pub full_disk_write_alert: bool,
@@ -67,6 +71,7 @@ impl Default for Config {
     fn default() -> Self {
         let dd = data_dir();
         Self {
+            language: Lang::default(),
             full_disk_write_alert: false,
             full_disk_read_alert: false,
             write_bytes_threshold: 5 * 1024 * 1024,
@@ -194,6 +199,11 @@ impl Config {
         }
         if let Some(n) = u64_key(v, &["whitelist_reload_sec"]) {
             c.whitelist_reload_sec = saturating_u32(n);
+        }
+        if let Some(s) = str_key(v, &["language", "Language", "lang", "Lang", "ui_language"]) {
+            if let Some(l) = Lang::from_tag(&s) {
+                c.language = l;
+            }
         }
         if let Some(s) = str_key(v, &["codex_home", "CodexHome"]) {
             c.codex_home = PathBuf::from(s);
@@ -392,6 +402,28 @@ mod tests {
                 "SilentMode": true
             }))
             .silent_mode
+        );
+    }
+
+    #[test]
+    fn language_defaults_to_chinese_and_accepts_tags() {
+        assert_eq!(Config::default().language, Lang::Zh);
+        assert_eq!(
+            Config::from_json_value(&serde_json::json!({})).language,
+            Lang::Zh
+        );
+        assert_eq!(
+            Config::from_json_value(&serde_json::json!({ "language": "en" })).language,
+            Lang::En
+        );
+        assert_eq!(
+            Config::from_json_value(&serde_json::json!({ "Language": "en-US" })).language,
+            Lang::En
+        );
+        // An unknown tag must not silently blank the preference.
+        assert_eq!(
+            Config::from_json_value(&serde_json::json!({ "language": "klingon" })).language,
+            Lang::Zh
         );
     }
 

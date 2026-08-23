@@ -9,13 +9,39 @@ use crate::theme as t;
 use crate::ui::charts;
 use crate::ui::shell;
 use crate::ui::widgets::{self, Btn, Tone};
-use disk_watch_core::{RankSnapshot, Request};
+use disk_watch_core::{tr, RankSnapshot, Request};
 
-const EXACT_EXPLAIN: &str = "ETW 生效：每个进程的累计字节来自内核 DiskIO 事件，归因是精确的。剩余未能归因的部分单独统计在「未归因」中。";
-const ESTIMATE_EXPLAIN: &str = "ETW 未生效：进程累计量由 PDH 逻辑计数器按比例保守估算，可能低估或高估单个进程；差额全部计入「未归因」。开启设置页的「ETW 磁盘」可获得精确归因。";
-const UNATTRIB_EXPLAIN: &str =
-    "物理盘总量减去所有已归因进程之和。系统缓存回写、内核线程和短命进程通常落在这里。";
-const WINDOW_LABELS: &[&str] = &["1 小时", "6 小时", "24 小时", "3 天", "7 天", "全部"];
+fn exact_explain() -> &'static str {
+    tr!(
+        "ETW 生效：每个进程的累计字节来自内核 DiskIO 事件，归因是精确的。剩余未能归因的部分单独统计在「未归因」中。",
+        "ETW is live: each process total comes from kernel DiskIO events, so attribution is exact. Whatever cannot be attributed is reported separately as Unattributed."
+    )
+}
+
+fn estimate_explain() -> &'static str {
+    tr!(
+        "ETW 未生效：进程累计量由 PDH 逻辑计数器按比例保守估算，可能低估或高估单个进程；差额全部计入「未归因」。开启设置页的「ETW 磁盘」可获得精确归因。",
+        "ETW is not live: process totals are a conservative proportional estimate from PDH logical counters and may under- or overstate a single process; the difference all goes to Unattributed. Turn on ETW disk tracing in Settings for exact attribution."
+    )
+}
+
+fn unattributed_explain() -> &'static str {
+    tr!(
+        "物理盘总量减去所有已归因进程之和。系统缓存回写、内核线程和短命进程通常落在这里。",
+        "The physical-disk total minus every attributed process. Cache write-back, kernel threads and short-lived processes usually land here."
+    )
+}
+
+fn window_labels() -> [&'static str; 6] {
+    [
+        tr!("1 小时", "1 hour"),
+        tr!("6 小时", "6 hours"),
+        tr!("24 小时", "24 hours"),
+        tr!("3 天", "3 days"),
+        tr!("7 天", "7 days"),
+        tr!("全部", "All time"),
+    ]
+}
 
 impl App {
     pub(crate) fn page_rank(&mut self, ui: &mut Ui) {
@@ -24,32 +50,47 @@ impl App {
             .as_ref()
             .map(|status| status.etw_active)
             .unwrap_or(false);
-        let explain = if etw { EXACT_EXPLAIN } else { ESTIMATE_EXPLAIN };
+        let explain = if etw {
+            exact_explain()
+        } else {
+            estimate_explain()
+        };
+        let labels = window_labels();
 
         let (title, sub) = crate::app::Tab::Rank.heading();
         let mut reset = false;
         let mut refresh = false;
         let mut window = self.rank_window;
         shell::page_header(ui, title, sub, |ui| {
-            if widgets::button(ui, "清零累计", Btn::Danger).clicked() {
+            if widgets::button(ui, tr!("清零累计", "Reset totals"), Btn::Danger).clicked() {
                 reset = true;
             }
-            if widgets::button(ui, "刷新", Btn::Secondary).clicked() {
+            if widgets::button(ui, tr!("刷新", "Refresh"), Btn::Secondary).clicked() {
                 refresh = true;
             }
             if etw {
-                widgets::pill_hint(ui, "ETW 精确归因", Tone::Ok, explain);
+                widgets::pill_hint(
+                    ui,
+                    tr!("ETW 精确归因", "ETW exact attribution"),
+                    Tone::Ok,
+                    explain,
+                );
             } else {
-                widgets::pill_hint(ui, "保守估算", Tone::Warn, explain);
+                widgets::pill_hint(
+                    ui,
+                    tr!("保守估算", "Conservative estimate"),
+                    Tone::Warn,
+                    explain,
+                );
             }
         });
         ui.horizontal(|ui| {
             ui.label(
-                eframe::egui::RichText::new("时间范围")
+                eframe::egui::RichText::new(tr!("时间范围", "Range"))
                     .size(crate::theme::size::MICRO)
                     .color(t::INK_3),
             );
-            if widgets::segmented(ui, "rank_window", &mut window, WINDOW_LABELS) {
+            if widgets::segmented(ui, "rank_window", &mut window, &labels) {
                 self.rank_window = window;
                 self.rank_loading = true;
                 self.force_rank_refresh();
@@ -61,10 +102,16 @@ impl App {
                 Ok(r) if r.ok => {
                     self.rank = RankSnapshot::default();
                     self.rank_loading = true;
-                    self.say_ok("排行累计已清零并写盘");
+                    self.say_ok(tr!(
+                        "排行累计已清零并写盘",
+                        "Ranking totals cleared and persisted"
+                    ));
                     self.force_rank_refresh();
                 }
-                Ok(r) => self.say_err(r.error.unwrap_or_else(|| "清零失败".into())),
+                Ok(r) => self.say_err(
+                    r.error
+                        .unwrap_or_else(|| tr!("清零失败", "Reset failed").into()),
+                ),
                 Err(e) => self.say_err(e),
             }
         }
@@ -72,10 +119,11 @@ impl App {
             self.force_rank_refresh();
         }
 
-        let range = WINDOW_LABELS
+        let lifetime = self.rank_window + 1 >= labels.len();
+        let range = labels
             .get(self.rank_window)
             .copied()
-            .unwrap_or("全部");
+            .unwrap_or(tr!("全部", "All time"));
         let rank_ready =
             !self.rank_loading && self.rank.window_sec == rank_window_seconds(self.rank_window);
         let display_rank = if rank_ready {
@@ -95,16 +143,22 @@ impl App {
             0.55
         };
         ui.multiply_opacity(opacity);
-        let write_title = if range == "全部" {
-            "累计总写盘".to_string()
+        let (write_title, read_title) = if lifetime {
+            (
+                tr!("累计总写盘", "Total written").to_string(),
+                tr!("累计总读盘", "Total read").to_string(),
+            )
         } else {
-            format!("近 {range}总写盘")
+            (
+                tr!(
+                    format!("近 {range}总写盘"),
+                    format!("Written · last {range}")
+                ),
+                tr!(format!("近 {range}总读盘"), format!("Read · last {range}")),
+            )
         };
-        let read_title = if range == "全部" {
-            "累计总读盘".to_string()
-        } else {
-            format!("近 {range}总读盘")
-        };
+        let loading_value = tr!("载入中", "Loading").to_string();
+        let loading_note = tr!("正在获取所选时间范围", "Fetching the selected range").to_string();
 
         ui.columns(2, |c| {
             c[0].push_id("rk0", |ui| {
@@ -114,15 +168,18 @@ impl App {
                     &if rank_ready {
                         fmt_mb(display_rank.disk_w_mb)
                     } else {
-                        "载入中".to_string()
+                        loading_value.clone()
                     },
                     &if rank_ready {
-                        format!("未归因 {}", fmt_mb(display_rank.unattributed_w_mb))
+                        tr!(
+                            format!("未归因 {}", fmt_mb(display_rank.unattributed_w_mb)),
+                            format!("unattributed {}", fmt_mb(display_rank.unattributed_w_mb))
+                        )
                     } else {
-                        "正在获取所选时间范围".to_string()
+                        loading_note.clone()
                     },
                     t::WRITE,
-                    UNATTRIB_EXPLAIN,
+                    unattributed_explain(),
                 );
             });
             c[1].push_id("rk1", |ui| {
@@ -132,15 +189,18 @@ impl App {
                     &if rank_ready {
                         fmt_mb(display_rank.disk_r_mb)
                     } else {
-                        "载入中".to_string()
+                        loading_value.clone()
                     },
                     &if rank_ready {
-                        format!("未归因 {}", fmt_mb(display_rank.unattributed_r_mb))
+                        tr!(
+                            format!("未归因 {}", fmt_mb(display_rank.unattributed_r_mb)),
+                            format!("unattributed {}", fmt_mb(display_rank.unattributed_r_mb))
+                        )
                     } else {
-                        "正在获取所选时间范围".to_string()
+                        loading_note.clone()
                     },
                     t::READ,
-                    UNATTRIB_EXPLAIN,
+                    unattributed_explain(),
                 );
             });
         });
@@ -163,10 +223,24 @@ impl App {
 
         ui.columns(2, |c| {
             c[0].push_id("rank_w", |ui| {
-                rank_column(ui, "写盘排行", &writers, max_w, t::WRITE, !rank_ready);
+                rank_column(
+                    ui,
+                    tr!("写盘排行", "Top writers"),
+                    &writers,
+                    max_w,
+                    t::WRITE,
+                    !rank_ready,
+                );
             });
             c[1].push_id("rank_r", |ui| {
-                rank_column(ui, "读盘排行", &readers, max_r, t::READ, !rank_ready);
+                rank_column(
+                    ui,
+                    tr!("读盘排行", "Top readers"),
+                    &readers,
+                    max_r,
+                    t::READ,
+                    !rank_ready,
+                );
             });
         });
     }
@@ -189,9 +263,25 @@ fn rank_column(
         });
         if rows.is_empty() {
             if loading {
-                widgets::empty_state(ui, "载入中", "正在获取所选时间范围的数据", 160.0);
+                widgets::empty_state(
+                    ui,
+                    tr!("载入中", "Loading"),
+                    tr!(
+                        "正在获取所选时间范围的数据",
+                        "Fetching data for the selected range"
+                    ),
+                    160.0,
+                );
             } else {
-                widgets::empty_state(ui, "暂无数据", "等待 daemon 累积所选时间范围的数据", 160.0);
+                widgets::empty_state(
+                    ui,
+                    tr!("暂无数据", "No data yet"),
+                    tr!(
+                        "等待 daemon 累积所选时间范围的数据",
+                        "Waiting for the daemon to accumulate the selected range"
+                    ),
+                    160.0,
+                );
             }
             return;
         }

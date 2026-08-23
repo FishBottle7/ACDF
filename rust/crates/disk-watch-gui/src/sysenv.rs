@@ -2,6 +2,7 @@
 //! reconciling the two logon scheduled tasks. Behaviour is unchanged from the
 //! single-file version; only the location moved.
 
+use disk_watch_core::tr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -180,7 +181,8 @@ pub fn which_pwsh() -> String {
 }
 
 pub fn spawn_daemon_process() -> Result<Child, String> {
-    let exe = find_daemon().ok_or_else(|| "未找到 acdf-daemon.exe".to_string())?;
+    let exe = find_daemon()
+        .ok_or_else(|| tr!("未找到 acdf-daemon.exe", "acdf-daemon.exe not found").to_string())?;
     let mut cmd = Command::new(&exe);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -191,7 +193,8 @@ pub fn spawn_daemon_process() -> Result<Child, String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.spawn().map_err(|e| format!("启动失败: {e}"))
+    cmd.spawn()
+        .map_err(|e| tr!(format!("启动失败: {e}"), format!("start failed: {e}")))
 }
 
 /// With ETW on we must go through the elevated task; spawning a normal-user
@@ -213,9 +216,12 @@ pub fn start_scheduled_daemon_task() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
-    let output = command
-        .output()
-        .map_err(|error| format!("无法调用任务计划程序: {error}"))?;
+    let output = command.output().map_err(|error| {
+        tr!(
+            format!("无法调用任务计划程序: {error}"),
+            format!("cannot invoke the task scheduler: {error}")
+        )
+    })?;
     if output.status.success() {
         return Ok(());
     }
@@ -223,7 +229,10 @@ pub fn start_scheduled_daemon_task() -> Result<(), String> {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let detail = if stderr.is_empty() { stdout } else { stderr };
     Err(if detail.is_empty() {
-        format!("启动计划任务 {MONITOR_TASK_NAME} 失败")
+        tr!(
+            format!("启动计划任务 {MONITOR_TASK_NAME} 失败"),
+            format!("could not start the {MONITOR_TASK_NAME} scheduled task")
+        )
     } else {
         detail
     })
@@ -263,10 +272,18 @@ fn shell_execute_runas_wait(file: &Path, args: &str, work_dir: &Path) -> Result<
         nShow: SW_HIDE.0,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }
-        .map_err(|error| format!("UAC 启动失败或已取消: {error}"))?;
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|error| {
+        tr!(
+            format!("UAC 启动失败或已取消: {error}"),
+            format!("the UAC prompt failed or was cancelled: {error}")
+        )
+    })?;
     if info.hProcess.is_invalid() {
-        return Err("提升进程未返回有效句柄".into());
+        return Err(tr!(
+            "提升进程未返回有效句柄",
+            "the elevated process returned no valid handle"
+        )
+        .into());
     }
 
     let result = match unsafe { WaitForSingleObject(info.hProcess, 45_000) } {
@@ -274,12 +291,21 @@ fn shell_execute_runas_wait(file: &Path, args: &str, work_dir: &Path) -> Result<
             let mut exit_code = 0;
             match unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) } {
                 Ok(()) if exit_code == 0 => Ok(()),
-                Ok(()) => Err(format!("配置脚本执行失败（退出码 {exit_code}）")),
-                Err(error) => Err(format!("读取配置进程退出码失败: {error}")),
+                Ok(()) => Err(tr!(
+                    format!("配置脚本执行失败（退出码 {exit_code}）"),
+                    format!("the setup script failed (exit code {exit_code})")
+                )),
+                Err(error) => Err(tr!(
+                    format!("读取配置进程退出码失败: {error}"),
+                    format!("cannot read the setup process exit code: {error}")
+                )),
             }
         }
-        WAIT_TIMEOUT => Err("配置脚本执行超时".into()),
-        other => Err(format!("等待配置进程失败: {}", other.0)),
+        WAIT_TIMEOUT => Err(tr!("配置脚本执行超时", "the setup script timed out").into()),
+        other => Err(tr!(
+            format!("等待配置进程失败: {}", other.0),
+            format!("waiting for the setup process failed: {}", other.0)
+        )),
     };
     let _ = unsafe { CloseHandle(info.hProcess) };
     result
@@ -427,7 +453,7 @@ pub fn run_powershell_encoded_elevated(
     } else if let Some(h) = find_powershell_host() {
         h
     } else {
-        return Err("未找到 PowerShell".into());
+        return Err(tr!("未找到 PowerShell", "PowerShell not found").into());
     };
     let args = format!(
         "-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded_command}"
@@ -440,7 +466,7 @@ pub fn run_powershell_encoded_hidden(encoded_command: &str, work_dir: &Path) -> 
     use std::os::windows::process::CommandExt;
 
     let Some(host) = find_powershell_host() else {
-        return Err("未找到 PowerShell".into());
+        return Err(tr!("未找到 PowerShell", "PowerShell not found").into());
     };
     let mut child = Command::new(host)
         .current_dir(work_dir)
@@ -458,23 +484,34 @@ pub fn run_powershell_encoded_hidden(encoded_command: &str, work_dir: &Path) -> 
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000)
         .spawn()
-        .map_err(|error| format!("无法启动配置脚本: {error}"))?;
+        .map_err(|error| {
+            tr!(
+                format!("无法启动配置脚本: {error}"),
+                format!("cannot start the setup script: {error}")
+            )
+        })?;
     for _ in 0..450 {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(format!(
-                    "配置脚本执行失败（退出码 {}）",
-                    status.code().unwrap_or(-1)
+                let code = status.code().unwrap_or(-1);
+                return Err(tr!(
+                    format!("配置脚本执行失败（退出码 {code}）"),
+                    format!("the setup script failed (exit code {code})")
                 ));
             }
             Ok(None) => thread::sleep(Duration::from_millis(100)),
-            Err(error) => return Err(format!("等待配置脚本失败: {error}")),
+            Err(error) => {
+                return Err(tr!(
+                    format!("等待配置脚本失败: {error}"),
+                    format!("waiting for the setup script failed: {error}")
+                ))
+            }
         }
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err("配置脚本执行超时".into())
+    Err(tr!("配置脚本执行超时", "the setup script timed out").into())
 }
 
 #[cfg(not(windows))]
@@ -482,7 +519,11 @@ pub fn run_powershell_encoded_elevated(
     _encoded_command: &str,
     _work_dir: &Path,
 ) -> Result<(), String> {
-    Err("当前平台不支持 PowerShell 提权".into())
+    Err(tr!(
+        "当前平台不支持 PowerShell 提权",
+        "PowerShell elevation is not supported on this platform"
+    )
+    .into())
 }
 
 #[cfg(not(windows))]
@@ -490,7 +531,11 @@ pub fn run_powershell_encoded_hidden(
     _encoded_command: &str,
     _work_dir: &Path,
 ) -> Result<(), String> {
-    Err("当前平台不支持 PowerShell 启动项配置".into())
+    Err(tr!(
+        "当前平台不支持 PowerShell 启动项配置",
+        "PowerShell autostart configuration is not supported on this platform"
+    )
+    .into())
 }
 
 #[cfg(test)]

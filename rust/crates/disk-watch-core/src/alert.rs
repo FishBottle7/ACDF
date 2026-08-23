@@ -19,6 +19,12 @@ pub struct TickOutcome {
     pub avg_write_iops: f64,
     /// Wall-clock seconds actually held when the alert fired (rounded).
     pub duration_sec: u32,
+    /// Start of this uninterrupted above-threshold episode. It stays stable
+    /// while `duration_sec` continues to grow after the initial notification.
+    pub started_at: DateTime<Utc>,
+    /// True only for the first outcome of an episode. Later outcomes update the
+    /// recent-alert duration without incrementing counters or notifying again.
+    pub is_new: bool,
     pub tops: Vec<ProcessIo>,
     pub suppressed: bool,
     /// Per-app offender that triggered this alert, if any.
@@ -28,6 +34,8 @@ pub struct TickOutcome {
 #[derive(Debug, Clone)]
 struct ProcTrack {
     first_hot: Option<DateTime<Utc>>,
+    alerted: bool,
+    last_duration_sec: u32,
     rate_window: VecDeque<f64>,
 }
 
@@ -37,8 +45,30 @@ impl ProcTrack {
         q.resize(cap.max(2), 0.0);
         Self {
             first_hot: None,
+            alerted: false,
+            last_duration_sec: 0,
             rate_window: q,
         }
+    }
+
+    fn start_if_needed(&mut self, now: DateTime<Utc>) {
+        if self.first_hot.is_none() {
+            self.first_hot = Some(now);
+            self.alerted = false;
+            self.last_duration_sec = 0;
+        }
+    }
+
+    fn reset_episode(&mut self) {
+        self.first_hot = None;
+        self.alerted = false;
+        self.last_duration_sec = 0;
+    }
+
+    fn duration_sec(&mut self, held_ms: u64) -> u32 {
+        let rounded = ((held_ms + 500) / 1000).max(1).min(u64::from(u32::MAX)) as u32;
+        self.last_duration_sec = self.last_duration_sec.max(rounded);
+        self.last_duration_sec
     }
 }
 
@@ -56,6 +86,12 @@ pub struct AlertState {
     proc_read: HashMap<(String, u32), ProcTrack>,
     last_proc_write_alert: Option<DateTime<Utc>>,
     last_proc_read_alert: Option<DateTime<Utc>>,
+    write_alerted: bool,
+    read_alerted: bool,
+    write_suppressed: bool,
+    read_suppressed: bool,
+    write_duration_sec: u32,
+    read_duration_sec: u32,
 }
 
 impl AlertState {
@@ -71,6 +107,12 @@ impl AlertState {
             proc_read: HashMap::new(),
             last_proc_write_alert: None,
             last_proc_read_alert: None,
+            write_alerted: false,
+            read_alerted: false,
+            write_suppressed: false,
+            read_suppressed: false,
+            write_duration_sec: 0,
+            read_duration_sec: 0,
         }
     }
 
@@ -114,9 +156,8 @@ impl AlertState {
                     t.rate_window.pop_front();
                 }
                 if hot {
-                    if t.first_hot.is_none() {
-                        t.first_hot = Some(now);
-                    }
+                    t.start_if_needed(now);
+                    let started_at = t.first_hot.unwrap_or(now);
                     let held_ms = t
                         .first_hot
                         .map(|t0| (now - t0).num_milliseconds().max(0) as u64)
@@ -128,17 +169,22 @@ impl AlertState {
                             .last_proc_write_alert
                             .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                             .unwrap_or(true);
-                        if cooled {
+                        if t.alerted || cooled {
+                            let is_new = !t.alerted;
                             let avg_w = mean(t.rate_window.iter().copied());
-                            self.last_proc_write_alert = Some(now);
-                            t.first_hot = None; // require re-hold after alert
-                            let dur = ((held_ms + 500) / 1000).max(1) as u32;
+                            if is_new {
+                                self.last_proc_write_alert = Some(now);
+                                t.alerted = true;
+                            }
+                            let dur = t.duration_sec(held_ms);
                             out.push(TickOutcome {
                                 kind: AlertKind::Write,
                                 avg_write_bps: snap.write_bps,
                                 avg_read_bps: snap.read_bps,
                                 avg_write_iops: snap.write_iops,
                                 duration_sec: dur,
+                                started_at,
+                                is_new,
                                 tops: vec![ProcessIo {
                                     name: p.name.clone(),
                                     pid: p.pid,
@@ -151,7 +197,7 @@ impl AlertState {
                         }
                     }
                 } else {
-                    t.first_hot = None;
+                    t.reset_episode();
                 }
             }
             self.proc_write.retain(|key, _| seen_w.contains(key));
@@ -177,9 +223,8 @@ impl AlertState {
                     t.rate_window.pop_front();
                 }
                 if hot {
-                    if t.first_hot.is_none() {
-                        t.first_hot = Some(now);
-                    }
+                    t.start_if_needed(now);
+                    let started_at = t.first_hot.unwrap_or(now);
                     let held_ms = t
                         .first_hot
                         .map(|t0| (now - t0).num_milliseconds().max(0) as u64)
@@ -189,17 +234,22 @@ impl AlertState {
                             .last_proc_read_alert
                             .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                             .unwrap_or(true);
-                        if cooled {
+                        if t.alerted || cooled {
+                            let is_new = !t.alerted;
                             let avg_r = mean(t.rate_window.iter().copied());
-                            self.last_proc_read_alert = Some(now);
-                            t.first_hot = None;
-                            let dur = ((held_ms + 500) / 1000).max(1) as u32;
+                            if is_new {
+                                self.last_proc_read_alert = Some(now);
+                                t.alerted = true;
+                            }
+                            let dur = t.duration_sec(held_ms);
                             out.push(TickOutcome {
                                 kind: AlertKind::Read,
                                 avg_write_bps: snap.write_bps,
                                 avg_read_bps: snap.read_bps,
                                 avg_write_iops: snap.write_iops,
                                 duration_sec: dur,
+                                started_at,
+                                is_new,
                                 tops: vec![ProcessIo {
                                     name: p.name.clone(),
                                     pid: p.pid,
@@ -212,7 +262,7 @@ impl AlertState {
                         }
                     }
                 } else {
-                    t.first_hot = None;
+                    t.reset_episode();
                 }
             }
             self.proc_read.retain(|key, _| seen_r.contains(key));
@@ -235,6 +285,9 @@ impl AlertState {
             self.write_window.clear();
             self.first_write = None;
             self.last_write_alert = None;
+            self.write_alerted = false;
+            self.write_suppressed = false;
+            self.write_duration_sec = 0;
         }
         while self.write_window.len() > w_win {
             self.write_window.remove(0);
@@ -248,7 +301,11 @@ impl AlertState {
         if write_hot {
             if self.first_write.is_none() {
                 self.first_write = Some(now);
+                self.write_alerted = false;
+                self.write_suppressed = false;
+                self.write_duration_sec = 0;
             }
+            let started_at = self.first_write.unwrap_or(now);
             let held_ms = self
                 .first_write
                 .map(|t| (now - t).num_milliseconds().max(0) as u64)
@@ -258,34 +315,47 @@ impl AlertState {
                 .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                 .unwrap_or(true);
 
-            if held_ms >= u64::from(w_sustain) * 1000 && cooled {
+            if held_ms >= u64::from(w_sustain) * 1000 && (self.write_alerted || cooled) {
+                let is_new = !self.write_alerted;
+                if is_new {
+                    let suppressed = (!tops_write.is_empty()
+                        && tops_write.iter().all(|p| wl.contains(&p.name)))
+                        || app_write_fired;
+                    self.last_write_alert = Some(now);
+                    self.write_alerted = true;
+                    self.write_suppressed = suppressed;
+                }
                 let non_wl: Vec<_> = tops_write
                     .iter()
                     .filter(|p| !wl.contains(&p.name) && p.write_bps >= 0.1 * 1024.0 * 1024.0)
                     .cloned()
                     .collect();
-                let suppressed =
-                    !tops_write.is_empty() && tops_write.iter().all(|p| wl.contains(&p.name));
-                self.last_write_alert = Some(now);
-                self.first_write = None;
-                let dur = ((held_ms + 500) / 1000).max(1) as u32;
+                let rounded = ((held_ms + 500) / 1000).max(1).min(u64::from(u32::MAX)) as u32;
+                self.write_duration_sec = self.write_duration_sec.max(rounded);
                 out.push(TickOutcome {
                     kind: AlertKind::Write,
                     avg_write_bps: avg_w,
                     avg_read_bps: avg_r_for_w,
                     avg_write_iops: avg_i,
-                    duration_sec: dur,
-                    tops: if suppressed {
+                    duration_sec: self.write_duration_sec,
+                    started_at,
+                    is_new,
+                    tops: if !tops_write.is_empty()
+                        && tops_write.iter().all(|p| wl.contains(&p.name))
+                    {
                         tops_write.to_vec()
                     } else {
                         non_wl
                     },
-                    suppressed: suppressed || app_write_fired,
+                    suppressed: self.write_suppressed,
                     culprit: None,
                 });
             }
         } else {
             self.first_write = None;
+            self.write_alerted = false;
+            self.write_suppressed = false;
+            self.write_duration_sec = 0;
         }
 
         // Aggregate read alarms are optional. ETW per-app read alarms above
@@ -296,6 +366,9 @@ impl AlertState {
             self.read_window.clear();
             self.first_read = None;
             self.last_read_alert = None;
+            self.read_alerted = false;
+            self.read_suppressed = false;
+            self.read_duration_sec = 0;
         }
         while self.read_window.len() > r_win {
             self.read_window.remove(0);
@@ -310,7 +383,11 @@ impl AlertState {
         if read_hot {
             if self.first_read.is_none() {
                 self.first_read = Some(now);
+                self.read_alerted = false;
+                self.read_suppressed = false;
+                self.read_duration_sec = 0;
             }
+            let started_at = self.first_read.unwrap_or(now);
             let held_ms = self
                 .first_read
                 .map(|t| (now - t).num_milliseconds().max(0) as u64)
@@ -320,34 +397,46 @@ impl AlertState {
                 .map(|t| cooldown_elapsed(now, t, cfg.cooldown_sec))
                 .unwrap_or(true);
 
-            if held_ms >= u64::from(r_sustain) * 1000 && cooled {
+            if held_ms >= u64::from(r_sustain) * 1000 && (self.read_alerted || cooled) {
+                let is_new = !self.read_alerted;
+                if is_new {
+                    let suppressed = (!tops_read.is_empty()
+                        && tops_read.iter().all(|p| wl.contains(&p.name)))
+                        || app_read_fired;
+                    self.last_read_alert = Some(now);
+                    self.read_alerted = true;
+                    self.read_suppressed = suppressed;
+                }
                 let non_wl: Vec<_> = tops_read
                     .iter()
                     .filter(|p| !wl.contains(&p.name) && p.read_bps >= 0.1 * 1024.0 * 1024.0)
                     .cloned()
                     .collect();
-                let suppressed =
-                    !tops_read.is_empty() && tops_read.iter().all(|p| wl.contains(&p.name));
-                self.last_read_alert = Some(now);
-                self.first_read = None;
-                let dur = ((held_ms + 500) / 1000).max(1) as u32;
+                let rounded = ((held_ms + 500) / 1000).max(1).min(u64::from(u32::MAX)) as u32;
+                self.read_duration_sec = self.read_duration_sec.max(rounded);
                 out.push(TickOutcome {
                     kind: AlertKind::Read,
                     avg_write_bps: avg_w2,
                     avg_read_bps: avg_r,
                     avg_write_iops: 0.0,
-                    duration_sec: dur,
-                    tops: if suppressed {
+                    duration_sec: self.read_duration_sec,
+                    started_at,
+                    is_new,
+                    tops: if !tops_read.is_empty() && tops_read.iter().all(|p| wl.contains(&p.name))
+                    {
                         tops_read.to_vec()
                     } else {
                         non_wl
                     },
-                    suppressed: suppressed || app_read_fired,
+                    suppressed: self.read_suppressed,
                     culprit: None,
                 });
             }
         } else {
             self.first_read = None;
+            self.read_alerted = false;
+            self.read_suppressed = false;
+            self.read_duration_sec = 0;
         }
 
         out
@@ -464,6 +553,52 @@ mod tests {
     }
 
     #[test]
+    fn app_alert_duration_continues_without_realerting() {
+        let cfg = quiet_disk_config();
+        let mut state = AlertState::new();
+        let process = writer(10.0 * 1024.0 * 1024.0);
+        let wl = Whitelist::default();
+
+        assert!(state
+            .on_tick(&cfg, &snapshot(0, 0.0), &[process.clone()], &[], &wl, true)
+            .is_empty());
+        let first = state.on_tick(&cfg, &snapshot(2, 0.0), &[process.clone()], &[], &wl, true);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].is_new);
+        assert_eq!(first[0].duration_sec, 2);
+
+        let update = state.on_tick(&cfg, &snapshot(5, 0.0), &[process], &[], &wl, true);
+        assert_eq!(update.len(), 1);
+        assert!(!update[0].is_new);
+        assert_eq!(update[0].duration_sec, 5);
+        assert_eq!(update[0].started_at, first[0].started_at);
+    }
+
+    #[test]
+    fn app_alert_survives_a_transient_sampler_gap_without_realerting() {
+        let mut cfg = quiet_disk_config();
+        cfg.app_write_bytes_threshold = 1024;
+        cfg.write_sustain_sec = 2;
+        let wl = Whitelist::default();
+        let process = ProcessIo {
+            name: "writer".into(),
+            pid: 42,
+            write_bps: 4096.0,
+            read_bps: 0.0,
+        };
+        let mut state = AlertState::new();
+
+        state.on_tick(&cfg, &snapshot(0, 0.0), &[process.clone()], &[], &wl, true);
+        let first = state.on_tick(&cfg, &snapshot(2, 0.0), &[process.clone()], &[], &wl, true);
+        let update = state.on_tick(&cfg, &snapshot(7, 0.0), &[process], &[], &wl, true);
+
+        assert!(first[0].is_new);
+        assert!(!update[0].is_new);
+        assert_eq!(update[0].started_at, first[0].started_at);
+        assert_eq!(update[0].duration_sec, 7);
+    }
+
+    #[test]
     fn etw_sustain_does_not_cross_same_name_processes() {
         let cfg = quiet_disk_config();
         let mut state = AlertState::new();
@@ -496,14 +631,7 @@ mod tests {
                 .len(),
             1
         );
-        state.on_tick(
-            &cfg,
-            &snapshot(3, 0.0),
-            &[second.clone()],
-            &[],
-            &wl,
-            true,
-        );
+        state.on_tick(&cfg, &snapshot(3, 0.0), &[second.clone()], &[], &wl, true);
         assert!(state
             .on_tick(&cfg, &snapshot(5, 0.0), &[second], &[], &wl, true)
             .is_empty());
@@ -553,6 +681,47 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert!(outcomes[0].culprit.is_none());
         assert!(!outcomes[0].suppressed);
+    }
+
+    #[test]
+    fn aggregate_alert_duration_continues_after_notification() {
+        let mut cfg = quiet_disk_config();
+        cfg.full_disk_write_alert = true;
+        cfg.write_bytes_threshold = 1024 * 1024;
+        let mut state = AlertState::new();
+        let process = writer(2.0 * 1024.0 * 1024.0);
+        let wl = Whitelist::default();
+
+        state.on_tick(
+            &cfg,
+            &snapshot(0, 10.0 * 1024.0 * 1024.0),
+            &[process.clone()],
+            &[],
+            &wl,
+            false,
+        );
+        let first = state.on_tick(
+            &cfg,
+            &snapshot(2, 10.0 * 1024.0 * 1024.0),
+            &[process.clone()],
+            &[],
+            &wl,
+            false,
+        );
+        let update = state.on_tick(
+            &cfg,
+            &snapshot(5, 10.0 * 1024.0 * 1024.0),
+            &[process],
+            &[],
+            &wl,
+            false,
+        );
+        assert_eq!(first.len(), 1);
+        assert!(first[0].is_new);
+        assert_eq!(update.len(), 1);
+        assert!(!update[0].is_new);
+        assert_eq!(update[0].duration_sec, 5);
+        assert_eq!(update[0].started_at, first[0].started_at);
     }
 
     #[test]

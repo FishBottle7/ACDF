@@ -19,15 +19,18 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use std::time::{Duration, Instant, SystemTime};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 const STATUS_PREFIX: &str = "ACDF_GUARDIAN ";
 const HOOK_PREFIX: &str = "ACDF_EVENT ";
-const POLL: Duration = Duration::from_millis(250);
+const LOOP_WAIT: Duration = Duration::from_millis(250);
 const EMIT_EVERY: Duration = Duration::from_secs(1);
 const PERSIST_EVERY: Duration = Duration::from_secs(10 * 60);
-const TRIGGER_SCAN_EVERY: Duration = Duration::from_millis(500);
+const PROCESS_SCAN_ACTIVE: Duration = Duration::from_secs(1);
+const PROCESS_SCAN_IDLE: Duration = Duration::from_secs(2);
+const TRIGGER_DISCOVERY_EVERY: Duration = Duration::from_secs(2);
+const TRIGGER_VERIFY_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Args {
@@ -159,6 +162,12 @@ impl HookEvent {
 struct ProtectedDatabase {
     path: PathBuf,
     fingerprint: sqlite_trigger::DatabaseFingerprint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryStamp {
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
 }
 
 struct FridaSession {
@@ -305,20 +314,59 @@ fn run() -> Result<()> {
     }
 
     let mut system = System::new();
+    let mut codex_pids = BTreeSet::new();
     let now = Instant::now();
     let mut last_emit = now.checked_sub(EMIT_EVERY).unwrap_or(now);
     let mut last_persist = Instant::now();
-    let now = Instant::now();
-    let mut last_trigger_scan = now.checked_sub(TRIGGER_SCAN_EVERY).unwrap_or(now);
+    let mut last_process_scan = now.checked_sub(PROCESS_SCAN_IDLE).unwrap_or(now);
+    let mut last_trigger_discovery = now.checked_sub(TRIGGER_DISCOVERY_EVERY).unwrap_or(now);
+    let mut last_trigger_verify = Instant::now();
+    let mut codex_directory_stamp = None;
 
     loop {
-        system.refresh_processes(ProcessesToUpdate::All, true);
+        let process_scan_every = if codex_pids.is_empty() {
+            PROCESS_SCAN_IDLE
+        } else {
+            PROCESS_SCAN_ACTIVE
+        };
+        if last_process_scan.elapsed() >= process_scan_every {
+            // Names and PIDs are enough here. The default sysinfo refresh also
+            // collects CPU, memory, disk usage and executable paths for every
+            // process, none of which guardian uses.
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            codex_pids = native_codex_pids(&system);
+            last_process_scan = Instant::now();
+        }
         if stop.load(Ordering::Relaxed) || !parent_is_alive(&system, args.parent_pid) {
             break;
         }
-        let codex_pids = native_codex_pids(&system);
 
-        if last_trigger_scan.elapsed() >= TRIGGER_SCAN_EVERY {
+        if last_trigger_discovery.elapsed() >= TRIGGER_DISCOVERY_EVERY {
+            match refresh_trigger_on_directory_change(
+                &codex_home,
+                &mut codex_directory_stamp,
+                &mut protected_database,
+            ) {
+                Ok(Some(installed)) => {
+                    if installed {
+                        run_trigger_installs = run_trigger_installs.saturating_add(1);
+                    }
+                    trigger_error = None;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    protected_database = None;
+                    trigger_error = Some(format!("trigger protection unavailable: {error:#}"));
+                }
+            }
+            last_trigger_discovery = Instant::now();
+        }
+
+        if last_trigger_verify.elapsed() >= TRIGGER_VERIFY_EVERY {
             match refresh_trigger(&codex_home, &mut protected_database) {
                 Ok(installed) => {
                     if installed {
@@ -331,7 +379,7 @@ fn run() -> Result<()> {
                     trigger_error = Some(format!("trigger protection unavailable: {error:#}"));
                 }
             }
-            last_trigger_scan = Instant::now();
+            last_trigger_verify = Instant::now();
         }
 
         drain_output(
@@ -442,7 +490,7 @@ fn run() -> Result<()> {
             last_persist = Instant::now();
         }
 
-        thread::sleep(POLL);
+        thread::sleep(LOOP_WAIT);
     }
 
     stop_sessions(&mut sessions, &mut completed);
@@ -527,6 +575,28 @@ fn refresh_trigger(codex_home: &Path, protected: &mut Option<ProtectedDatabase>)
         path,
     });
     Ok(installed)
+}
+
+fn directory_stamp(path: &Path) -> std::io::Result<DirectoryStamp> {
+    let metadata = fs::metadata(path)?;
+    Ok(DirectoryStamp {
+        created: metadata.created().ok(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn refresh_trigger_on_directory_change(
+    codex_home: &Path,
+    previous_stamp: &mut Option<DirectoryStamp>,
+    protected: &mut Option<ProtectedDatabase>,
+) -> Result<Option<bool>> {
+    let current_stamp = directory_stamp(codex_home)
+        .with_context(|| format!("inspect Codex home {}", codex_home.display()))?;
+    if previous_stamp.as_ref() == Some(&current_stamp) {
+        return Ok(None);
+    }
+    *previous_stamp = Some(current_stamp);
+    refresh_trigger(codex_home, protected).map(Some)
 }
 
 fn stop_sessions(sessions: &mut HashMap<u32, FridaSession>, completed: &mut Counters) {
@@ -921,5 +991,36 @@ mod tests {
         );
         assert_eq!(status.dropped_write_calls, 12);
         assert_eq!(status.dropped_bytes, 120);
+    }
+
+    #[test]
+    fn unchanged_codex_directory_skips_database_refresh() {
+        let root = std::env::temp_dir().join(format!(
+            "acdf-guardian-cache-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mut stamp = None;
+        let mut protected = None;
+
+        assert_eq!(
+            refresh_trigger_on_directory_change(&root, &mut stamp, &mut protected).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            refresh_trigger_on_directory_change(&root, &mut stamp, &mut protected).unwrap(),
+            None
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resident_scans_do_not_regress_to_subsecond_full_refreshes() {
+        assert!(PROCESS_SCAN_ACTIVE >= Duration::from_secs(1));
+        assert!(PROCESS_SCAN_IDLE >= PROCESS_SCAN_ACTIVE);
+        assert!(TRIGGER_DISCOVERY_EVERY >= Duration::from_secs(2));
+        assert!(TRIGGER_VERIFY_EVERY >= Duration::from_secs(30));
     }
 }

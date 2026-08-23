@@ -25,6 +25,16 @@ pub struct ProcessIo {
     pub read_bps: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct SampleBatch {
+    pub disk: DiskSnapshot,
+    pub top_writers: Vec<ProcessIo>,
+    pub top_readers: Vec<ProcessIo>,
+    /// False means at least one optional `\Process(*)` array was unavailable.
+    /// The physical counters in `disk` remain valid in that case.
+    pub process_counters_complete: bool,
+}
+
 pub struct Sampler {
     #[cfg(windows)]
     inner: windows_impl::PdhSampler,
@@ -45,10 +55,7 @@ impl Sampler {
     }
 
     /// One sample tick: collect PDH once, return disk + process rankings.
-    pub fn tick(
-        &mut self,
-        top_n: usize,
-    ) -> Result<(DiskSnapshot, Vec<ProcessIo>, Vec<ProcessIo>), SamplerError> {
+    pub fn tick(&mut self, top_n: usize) -> Result<SampleBatch, SamplerError> {
         #[cfg(windows)]
         {
             self.inner.tick(top_n)
@@ -61,18 +68,15 @@ impl Sampler {
     }
 
     pub fn snapshot(&mut self) -> Result<DiskSnapshot, SamplerError> {
-        let (d, _, _) = self.tick(5)?;
-        Ok(d)
+        Ok(self.tick(5)?.disk)
     }
 
     pub fn top_writers(&mut self, n: usize) -> Result<Vec<ProcessIo>, SamplerError> {
-        let (_, w, _) = self.tick(n)?;
-        Ok(w)
+        Ok(self.tick(n)?.top_writers)
     }
 
     pub fn top_readers(&mut self, n: usize) -> Result<Vec<ProcessIo>, SamplerError> {
-        let (_, _, r) = self.tick(n)?;
-        Ok(r)
+        Ok(self.tick(n)?.top_readers)
     }
 }
 
@@ -98,6 +102,7 @@ mod windows_impl {
         proc_read: PDH_HCOUNTER,
         primed: bool,
         last_collect: Instant,
+        process_counter_error: Option<String>,
     }
 
     impl PdhSampler {
@@ -144,6 +149,7 @@ mod windows_impl {
                 proc_read,
                 primed: false,
                 last_collect: now.checked_sub(Duration::from_secs(10)).unwrap_or(now),
+                process_counter_error: None,
             };
             // Prime rate counters
             s.collect_raw()?;
@@ -165,10 +171,7 @@ mod windows_impl {
         }
 
         /// Collect at most once per ~800ms so rate counters stay valid without multi-sleep.
-        pub fn tick(
-            &mut self,
-            top_n: usize,
-        ) -> Result<(DiskSnapshot, Vec<ProcessIo>, Vec<ProcessIo>), SamplerError> {
+        pub fn tick(&mut self, top_n: usize) -> Result<SampleBatch, SamplerError> {
             // Caller (daemon) owns the sleep interval; only enforce a small minimum
             // so PDH rate counters stay valid after prime.
             let elapsed = self.last_collect.elapsed();
@@ -182,8 +185,26 @@ mod windows_impl {
             let write_iops = formatted_value_soft(self.disk_w_iops);
             let read_bps = formatted_value_soft(self.disk_read);
 
-            let writes = formatted_array(self.proc_write)?;
-            let reads = formatted_array(self.proc_read)?;
+            let (writes, write_error) =
+                soften_process_array(formatted_array_retry(self.proc_write));
+            let (reads, read_error) = soften_process_array(formatted_array_retry(self.proc_read));
+            let process_error = [
+                write_error.map(|e| format!("write: {e}")),
+                read_error.map(|e| format!("read: {e}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+            if process_error.is_empty() {
+                if self.process_counter_error.take().is_some() {
+                    tracing::info!("PDH process counters recovered");
+                }
+            } else if self.process_counter_error.as_deref() != Some(process_error.as_str()) {
+                tracing::warn!("PDH process counters unavailable for this tick: {process_error}");
+                self.process_counter_error = Some(process_error);
+            }
+            let process_counters_complete = self.process_counter_error.is_none();
 
             let mut w_map: HashMap<String, f64> = HashMap::new();
             let mut r_map: HashMap<String, f64> = HashMap::new();
@@ -215,6 +236,7 @@ mod windows_impl {
 
             let mut writers: Vec<ProcessIo> = all
                 .iter()
+                .filter(|(_, (w, _))| *w > 0.0)
                 .map(|(name, (w, r))| ProcessIo {
                     pid: best_pid_for(&pids_by_name, name, true),
                     name: name.clone(),
@@ -231,6 +253,7 @@ mod windows_impl {
 
             let mut readers: Vec<ProcessIo> = all
                 .iter()
+                .filter(|(_, (_, r))| *r > 0.0)
                 .map(|(name, (w, r))| ProcessIo {
                     pid: best_pid_for(&pids_by_name, name, false),
                     name: name.clone(),
@@ -245,16 +268,17 @@ mod windows_impl {
             });
             readers.truncate(top_n);
 
-            Ok((
-                DiskSnapshot {
+            Ok(SampleBatch {
+                disk: DiskSnapshot {
                     ts: Utc::now(),
                     write_bps,
                     write_iops,
                     read_bps,
                 },
-                writers,
-                readers,
-            ))
+                top_writers: writers,
+                top_readers: readers,
+                process_counters_complete,
+            })
         }
     }
 
@@ -352,6 +376,21 @@ mod windows_impl {
         }
     }
 
+    fn formatted_array_retry(counter: PDH_HCOUNTER) -> Result<Vec<(String, f64)>, SamplerError> {
+        formatted_array(counter).or_else(|first| {
+            formatted_array(counter).map_err(|second| {
+                SamplerError::Counter(format!("{second}; immediate retry after {first}"))
+            })
+        })
+    }
+
+    fn soften_process_array<T>(result: Result<Vec<T>, SamplerError>) -> (Vec<T>, Option<String>) {
+        match result {
+            Ok(values) => (values, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        }
+    }
+
     fn skip_proc(name: &str) -> bool {
         name.eq_ignore_ascii_case("_Total") || name.eq_ignore_ascii_case("Idle")
     }
@@ -439,6 +478,25 @@ mod windows_impl {
             *pids.iter().max().unwrap_or(&0)
         } else {
             best_pid
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn one_failed_process_array_does_not_discard_the_other() {
+            let (writes, write_error) = soften_process_array::<(String, f64)>(Err(
+                SamplerError::Counter("array data 3221228474".into()),
+            ));
+            let (reads, read_error) =
+                soften_process_array::<(String, f64)>(Ok(vec![("scanner".into(), 42.0)]));
+
+            assert!(writes.is_empty());
+            assert!(write_error.is_some());
+            assert_eq!(reads, vec![("scanner".into(), 42.0)]);
+            assert!(read_error.is_none());
         }
     }
 }

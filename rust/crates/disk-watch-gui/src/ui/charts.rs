@@ -261,8 +261,8 @@ pub fn plot_time(
                     }
                 }
             });
-            // Keep repainting while hovering so crosshair and readout track.
-            ui.ctx().request_repaint();
+            // Pointer movement already schedules a repaint; a stationary
+            // crosshair must not turn into an unlimited render loop.
         }
     }
 }

@@ -9,6 +9,7 @@ mod alert;
 mod codex;
 mod config;
 mod etw_disk;
+pub mod i18n;
 mod ipc;
 mod rank;
 mod sample;
@@ -21,12 +22,13 @@ pub use codex::{
 };
 pub use config::{Config, ConfigError};
 pub use etw_disk::{EtwDiskDelta, EtwDiskProbe, EtwProcessBytes};
+pub use i18n::Lang;
 pub use ipc::{
     read_ipc_line, GuardianStatus, Request, Response, StatusSnapshot, TopProc, IPC_ADDR,
     IPC_MAX_LINE,
 };
 pub use rank::{RankEntry, RankSnapshot, RankStore};
-pub use sample::{DiskSnapshot, ProcessIo, Sampler, SamplerError};
+pub use sample::{DiskSnapshot, ProcessIo, SampleBatch, Sampler, SamplerError};
 pub use whitelist::Whitelist;
 
 use std::path::PathBuf;

@@ -11,14 +11,30 @@ use crate::theme::{self as t, motion, size};
 use crate::ui::charts;
 use crate::ui::shell;
 use crate::ui::widgets::{self, Btn, Tone};
-use disk_watch_core::Request;
+use disk_watch_core::{tr, Request};
 
 /// Why per-process numbers can differ from the physical totals. Shown once, on
 /// hover, instead of being repeated as a subtitle under every chart.
-const ETW_EXPLAIN: &str = "ETW 已生效：进程数值来自内核 DiskIO 事件，是该进程实际落到物理盘的字节，可直接与整盘吞吐比较。";
-const PDH_EXPLAIN: &str = "ETW 未生效：进程数值来自 PDH 的逻辑读写计数器，包含被系统缓存吸收的 I/O，因此可能高于物理盘吞吐，只能作为候选排查线索。开启设置页的「ETW 磁盘」可获得精确归因。";
-const WINDOW_EXPLAIN: &str =
-    "图表只保留最近 180 秒。启动后窗口从第一个样本开始生长，满窗后向左滚动，因此时间轴不会被压缩。";
+fn etw_explain() -> &'static str {
+    tr!(
+        "ETW 已生效：进程数值来自内核 DiskIO 事件，是该进程实际落到物理盘的字节，可直接与整盘吞吐比较。",
+        "ETW is live: per-process figures come from kernel DiskIO events and are the bytes that process actually put on the physical disk, so they compare directly with the whole-disk throughput."
+    )
+}
+
+fn pdh_explain() -> &'static str {
+    tr!(
+        "ETW 未生效：进程数值来自 PDH 的逻辑读写计数器，包含被系统缓存吸收的 I/O，因此可能高于物理盘吞吐，只能作为候选排查线索。开启设置页的「ETW 磁盘」可获得精确归因。",
+        "ETW is not live: per-process figures come from PDH logical counters, which include I/O absorbed by the system cache. They can exceed the physical throughput and are only a lead worth checking. Turn on ETW disk tracing in Settings for exact attribution."
+    )
+}
+
+fn window_explain() -> &'static str {
+    tr!(
+        "图表只保留最近 180 秒。启动后窗口从第一个样本开始生长，满窗后向左滚动，因此时间轴不会被压缩。",
+        "The chart keeps the last 180 seconds. The window grows from the first sample and then scrolls left once full, so the time axis is never squeezed."
+    )
+}
 
 /// Both bottom panels share one body height so the two columns stay level and
 /// the page never reflows as processes come and go — the list scrolls instead.
@@ -30,10 +46,12 @@ impl App {
         let mut start = false;
         let mut ping = false;
         shell::page_header(ui, title, sub, |ui| {
-            if widgets::button(ui, "检测连接", Btn::Secondary).clicked() {
+            if widgets::button(ui, tr!("检测连接", "Test connection"), Btn::Secondary).clicked()
+            {
                 ping = true;
             }
-            if self.status.is_none() && widgets::button(ui, "启动服务", Btn::Primary).clicked()
+            if self.status.is_none()
+                && widgets::button(ui, tr!("启动服务", "Start service"), Btn::Primary).clicked()
             {
                 start = true;
             }
@@ -43,8 +61,11 @@ impl App {
         }
         if ping {
             match rpc(Request::Ping) {
-                Ok(r) if r.ok => self.say_ok("IPC 连接正常"),
-                Ok(r) => self.say_err(r.error.unwrap_or_else(|| "连接失败".into())),
+                Ok(r) if r.ok => self.say_ok(tr!("IPC 连接正常", "IPC connection is healthy")),
+                Ok(r) => self.say_err(
+                    r.error
+                        .unwrap_or_else(|| tr!("连接失败", "Connection failed").into()),
+                ),
                 Err(e) => self.say_err(e),
             }
         }
@@ -54,8 +75,11 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 widgets::empty_state(
                     ui,
-                    "监控服务未连接",
-                    "点击右上角「启动服务」开始采集",
+                    tr!("监控服务未连接", "Monitor service not connected"),
+                    tr!(
+                        "点击右上角「启动服务」开始采集",
+                        "Use Start service, top right, to begin measuring"
+                    ),
                     200.0,
                 );
             });
@@ -74,9 +98,15 @@ impl App {
 
         widgets::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            widgets::section_with(ui, "物理盘吞吐", "MB/s", WINDOW_EXPLAIN, |ui| {
-                widgets::pill(ui, "180s 窗口", Tone::Neutral);
-            });
+            widgets::section_with(
+                ui,
+                tr!("物理盘吞吐", "Physical disk throughput"),
+                "MB/s",
+                window_explain(),
+                |ui| {
+                    widgets::pill(ui, tr!("180s 窗口", "180s window"), Tone::Neutral);
+                },
+            );
             let w_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t_unix, p.write_mb]).collect();
             let r_line: Vec<[f64; 2]> = self.hist.iter().map(|p| [p.t_unix, p.read_mb]).collect();
             charts::plot_time(
@@ -84,8 +114,8 @@ impl App {
                 "disk",
                 chart_h,
                 vec![
-                    (t::WRITE, "写盘".into(), w_line),
-                    (t::READ, "读盘".into(), r_line),
+                    (t::WRITE, tr!("写盘", "write").into(), w_line),
+                    (t::READ, tr!("读盘", "read").into(), r_line),
                 ],
                 WINDOW_SEC,
                 true,
@@ -112,7 +142,7 @@ impl App {
             c[0].push_id("k0", |ui| {
                 charts::kpi_card(
                     ui,
-                    "写盘",
+                    tr!("写盘", "Write"),
                     s.write_bps / (1024.0 * 1024.0),
                     "MB/s",
                     t::WRITE,
@@ -123,7 +153,7 @@ impl App {
             c[1].push_id("k1", |ui| {
                 charts::kpi_card(
                     ui,
-                    "读盘",
+                    tr!("读盘", "Read"),
                     s.read_bps / (1024.0 * 1024.0),
                     "MB/s",
                     t::READ,
@@ -134,22 +164,28 @@ impl App {
             c[2].push_id("k2", |ui| {
                 charts::kpi_card(
                     ui,
-                    "写 IOPS",
+                    tr!("写 IOPS", "Write IOPS"),
                     s.write_iops,
-                    "次/秒",
+                    tr!("次/秒", "ops/s"),
                     t::WARN,
                     &i_trend,
-                    "物理盘每秒写入操作数。小文件密集写入时 IOPS 会远高于吞吐所暗示的水平。",
+                    tr!(
+                        "物理盘每秒写入操作数。小文件密集写入时 IOPS 会远高于吞吐所暗示的水平。",
+                        "Write operations per second on the physical disk. Dense small-file writes push IOPS far above what the throughput suggests."
+                    ),
                 );
             });
             c[3].push_id("k3", |ui| {
                 charts::kpi_text_card(
                     ui,
-                    "今日告警",
+                    tr!("今日告警", "Alerts today"),
                     &alerts,
-                    "写 / 读",
+                    tr!("写 / 读", "write / read"),
                     t::series_color(4),
-                    "今天已触发的写盘告警数与读盘告警数。白名单进程和静默模式下的抑制不计入。",
+                    tr!(
+                        "今天已触发的写盘告警数与读盘告警数。白名单进程和静默模式下的抑制不计入。",
+                        "Write and read alerts raised today. Whitelisted processes and anything suppressed by silent mode are not counted."
+                    ),
                 );
             });
         });
@@ -159,20 +195,31 @@ impl App {
     /// page used to need three screens of scrolling to show the same data.
     fn proc_chart_card(&mut self, ui: &mut Ui, s: &StatusSnapshot, height: f32) {
         let etw = s.etw_active;
-        let explain = if etw { ETW_EXPLAIN } else { PDH_EXPLAIN };
+        let explain = if etw { etw_explain() } else { pdh_explain() };
         let mut mode = self.proc_chart;
 
         widgets::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            widgets::section_with(ui, "进程归因", "MB/s", explain, |ui| {
-                widgets::segmented(ui, "proc_mode", &mut mode, &["写入", "读取"]);
-                ui.add_space(8.0);
-                if etw {
-                    widgets::pill(ui, "ETW 精确", Tone::Ok);
-                } else {
-                    widgets::pill(ui, "PDH 估算", Tone::Warn);
-                }
-            });
+            widgets::section_with(
+                ui,
+                tr!("进程归因", "Per-process attribution"),
+                "MB/s",
+                explain,
+                |ui| {
+                    widgets::segmented(
+                        ui,
+                        "proc_mode",
+                        &mut mode,
+                        &[tr!("写入", "Write"), tr!("读取", "Read")],
+                    );
+                    ui.add_space(8.0);
+                    if etw {
+                        widgets::pill(ui, tr!("ETW 精确", "ETW exact"), Tone::Ok);
+                    } else {
+                        widgets::pill(ui, tr!("PDH 估算", "PDH estimate"), Tone::Warn);
+                    }
+                },
+            );
 
             let names = if mode == 0 {
                 self.series_w.clone()
@@ -202,7 +249,12 @@ impl App {
                 .collect();
 
             if lines.is_empty() || lines.iter().all(|(_, _, p)| p.len() < 2) {
-                widgets::empty_state(ui, "采集中", "等待前两个样本", height);
+                widgets::empty_state(
+                    ui,
+                    tr!("采集中", "Measuring"),
+                    tr!("等待前两个样本", "Waiting for the first two samples"),
+                    height,
+                );
             } else {
                 charts::plot_time(
                     ui,
@@ -221,20 +273,31 @@ impl App {
         widgets::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let explain = if s.etw_active {
-                ETW_EXPLAIN
+                etw_explain()
             } else {
-                PDH_EXPLAIN
+                pdh_explain()
             };
-            widgets::section_with(ui, "当前进程", "", explain, |ui| {
-                if s.etw_active {
-                    widgets::pill(ui, "ETW", Tone::Ok);
-                } else {
-                    widgets::pill(ui, "PDH", Tone::Warn);
-                }
-            });
+            widgets::section_with(
+                ui,
+                tr!("当前进程", "Live processes"),
+                "",
+                explain,
+                |ui| {
+                    if s.etw_active {
+                        widgets::pill(ui, "ETW", Tone::Ok);
+                    } else {
+                        widgets::pill(ui, "PDH", Tone::Warn);
+                    }
+                },
+            );
 
             if s.top_writers.is_empty() {
-                widgets::empty_state(ui, "暂无活动进程", "", PANEL_BODY_H);
+                widgets::empty_state(
+                    ui,
+                    tr!("暂无活动进程", "No active process"),
+                    "",
+                    PANEL_BODY_H,
+                );
                 return;
             }
 
@@ -248,10 +311,10 @@ impl App {
             let (hdr, _) = ui.allocate_exact_size(Vec2::new(full, 18.0), Sense::hover());
             let mut x = hdr.left();
             for (label, w, right) in [
-                ("进程", name_w, false),
+                (tr!("进程", "Process"), name_w, false),
                 ("PID", pid_w, false),
-                ("写 MB/s", num_w, true),
-                ("读 MB/s", num_w, true),
+                (tr!("写 MB/s", "Write MB/s"), num_w, true),
+                (tr!("读 MB/s", "Read MB/s"), num_w, true),
             ] {
                 ui.painter().text(
                     egui::pos2(if right { x + w } else { x }, hdr.center().y),
@@ -338,13 +401,22 @@ impl App {
     fn panel_alerts(&self, ui: &mut Ui) {
         widgets::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            widgets::section_with(ui, "最近告警", "", "", |ui| {
+            widgets::section_with(ui, tr!("最近告警", "Recent alerts"), "", "", |ui| {
                 if !self.alerts.is_empty() {
-                    widgets::pill(ui, &format!("{} 条", self.alerts.len()), Tone::Neutral);
+                    let n = self.alerts.len();
+                    widgets::pill(ui, &tr!(format!("{n} 条"), format!("{n}")), Tone::Neutral);
                 }
             });
             if self.alerts.is_empty() {
-                widgets::empty_state(ui, "暂无告警", "阈值未被持续突破", PANEL_BODY_H);
+                widgets::empty_state(
+                    ui,
+                    tr!("暂无告警", "No alerts"),
+                    tr!(
+                        "阈值未被持续突破",
+                        "No threshold has been exceeded long enough"
+                    ),
+                    PANEL_BODY_H,
+                );
                 return;
             }
             egui::ScrollArea::vertical()

@@ -108,7 +108,10 @@ impl RankStore {
         }
         let (recent, history_needs_rewrite) = load_recent(&recent_path);
         if let Some(current) = data.current_bucket.as_ref() {
-            if recent.iter().any(|bucket| bucket.start_unix == current.start_unix) {
+            if recent
+                .iter()
+                .any(|bucket| bucket.start_unix == current.start_unix)
+            {
                 data.current_bucket = None;
                 dirty = true;
             }
@@ -146,9 +149,7 @@ impl RankStore {
     pub fn snapshot_recent(&self, window_sec: u64) -> RankSnapshot {
         let window_sec = window_sec.clamp(RECENT_BUCKET_SECS as u64, RECENT_RETENTION_SECS as u64);
         aggregate_recent(
-            self.recent
-                .iter()
-                .chain(self.data.current_bucket.iter()),
+            self.recent.iter().chain(self.data.current_bucket.iter()),
             window_sec,
             unix_now(),
         )
@@ -285,7 +286,11 @@ impl RankStore {
 
     fn rotate_recent(&mut self, t_unix: i64) {
         let bucket_start = t_unix.div_euclid(RECENT_BUCKET_SECS) * RECENT_BUCKET_SECS;
-        let current_start = self.data.current_bucket.as_ref().map(|bucket| bucket.start_unix);
+        let current_start = self
+            .data
+            .current_bucket
+            .as_ref()
+            .map(|bucket| bucket.start_unix);
         match current_start {
             None => {
                 self.data.current_bucket = Some(RankBucket {
@@ -369,7 +374,10 @@ fn append_recent(path: &Path, bucket: &RankBucket) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     serde_json::to_writer(&mut file, bucket)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     file.write_all(b"\n")?;

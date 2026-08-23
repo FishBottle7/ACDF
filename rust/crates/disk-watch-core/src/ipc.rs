@@ -163,6 +163,10 @@ pub struct StatusSnapshot {
     pub read_bps: f64,
     pub write_iops: f64,
     pub last_alert: Option<String>,
+    /// Newest-first alert messages. An existing message is replaced in place
+    /// while its underlying above-threshold episode remains active.
+    #[serde(default)]
+    pub recent_alerts: Vec<String>,
     pub alert_write_today: u64,
     pub alert_read_today: u64,
     pub persist_stats: bool,

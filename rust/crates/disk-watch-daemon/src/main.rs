@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use disk_watch_core::{
-    codex_has_logs_reparse, codex_is_logs_ram_mode, codex_process_running, read_ipc_line,
+    codex_has_logs_reparse, codex_is_logs_ram_mode, codex_process_running, i18n, read_ipc_line, tr,
     AlertKind, AlertState, Config, EtwDiskDelta, EtwDiskProbe, EtwProcessBytes, ProcessIo,
     RankStore, Request, Response, Sampler, StatusSnapshot, TopProc, Whitelist, IPC_ADDR,
     MUTEX_NAME,
@@ -148,10 +148,41 @@ fn alert_toast_body(
     app_scoped: bool,
 ) -> String {
     if app_scoped {
-        format!("{lead}\n持续 {duration_sec}s")
+        tr!(
+            format!("{lead}\n持续 {duration_sec}s"),
+            format!("{lead}\nsustained {duration_sec}s")
+        )
     } else {
-        format!("{lead} · 持续 {duration_sec}s\n物理盘 {physical_w_mb:.1}/{physical_r_mb:.1} MB/s")
+        tr!(
+            format!(
+                "{lead} · 持续 {duration_sec}s\n物理盘 {physical_w_mb:.1}/{physical_r_mb:.1} MB/s"
+            ),
+            format!(
+                "{lead} · sustained {duration_sec}s\nphysical disk {physical_w_mb:.1}/{physical_r_mb:.1} MB/s"
+            )
+        )
     }
+}
+
+const RECENT_ALERT_LIMIT: usize = 12;
+
+fn raw_alert_event_id(raw: &str) -> Option<&str> {
+    raw.split_ascii_whitespace()
+        .find_map(|token| token.strip_prefix("event="))
+}
+
+fn upsert_recent_alert(status: &mut StatusSnapshot, event_id: &str, message: String, is_new: bool) {
+    if let Some(index) = status
+        .recent_alerts
+        .iter()
+        .position(|raw| raw_alert_event_id(raw) == Some(event_id))
+    {
+        status.recent_alerts[index] = message.clone();
+    } else if is_new {
+        status.recent_alerts.insert(0, message.clone());
+        status.recent_alerts.truncate(RECENT_ALERT_LIMIT);
+    }
+    status.last_alert = Some(message);
 }
 
 fn etw_process_rates(
@@ -307,11 +338,13 @@ fn find_ram_script() -> Option<std::path::PathBuf> {
 
 fn run_dismount_ram_disk() -> Result<String, String> {
     let script = find_ram_script().ok_or_else(|| {
-        "找不到 codex-logs-ram.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string()
+        tr!(
+            "找不到 codex-logs-ram.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string(),
+            "codex-logs-ram.ps1 not found (run from the DiskWatch source tree, or copy tools/)"
+                .to_string()
+        )
     })?;
-    let pwsh = which_pwsh().ok_or_else(|| {
-        "找不到受信任的 PowerShell（仅检查系统安装路径；不会使用 PATH）".to_string()
-    })?;
+    let pwsh = which_pwsh().ok_or_else(|| no_trusted_powershell())?;
     let mut cmd = std::process::Command::new(&pwsh);
     cmd.arg("-NoProfile")
         .arg("-ExecutionPolicy")
@@ -321,7 +354,12 @@ fn run_dismount_ram_disk() -> Result<String, String> {
         .arg("-DismountRamDisk");
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("NO_COLOR", "1");
-    let out = cmd.output().map_err(|e| format!("无法启动 pwsh: {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        tr!(
+            format!("无法启动 pwsh: {e}"),
+            format!("cannot start pwsh: {e}")
+        )
+    })?;
     let stdout = decode_console_bytes(&out.stdout);
     let stderr = decode_console_bytes(&out.stderr);
     let raw = strip_ansi(&format!("{stdout}\n{stderr}"));
@@ -346,7 +384,10 @@ fn run_dismount_ram_disk() -> Result<String, String> {
         let _ = std::fs::write(&p, format!("{header}{full}\n"));
         p
     };
-    let log_hint = format!("完整日志: {}", log_path.display());
+    let log_hint = tr!(
+        format!("完整日志: {}", log_path.display()),
+        format!("full log: {}", log_path.display())
+    );
 
     if out.status.success() {
         let summary = full
@@ -356,7 +397,7 @@ fn run_dismount_ram_disk() -> Result<String, String> {
                 let t = l.trim();
                 !t.is_empty() && !t.starts_with('[')
             })
-            .unwrap_or("已卸下内存盘");
+            .unwrap_or(tr!("已卸下内存盘", "RAM disk dismounted"));
         Ok(format!("{summary}\n{log_hint}"))
     } else {
         let code = out
@@ -365,12 +406,25 @@ fn run_dismount_ram_disk() -> Result<String, String> {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "?".into());
         let body = if full.is_empty() {
-            "(无脚本输出)".into()
+            tr!("(无脚本输出)", "(no script output)").to_string()
         } else {
             full
         };
-        Err(format!("卸盘失败 (exit {code})。\n{body}\n{log_hint}"))
+        Err(tr!(
+            format!("卸盘失败 (exit {code})。\n{body}\n{log_hint}"),
+            format!("Dismount failed (exit {code}).\n{body}\n{log_hint}")
+        ))
     }
+}
+
+/// Shared by both script runners: the daemon can be a Highest scheduled task,
+/// so a missing system PowerShell is never worked around via PATH.
+fn no_trusted_powershell() -> String {
+    tr!(
+        "找不到受信任的 PowerShell（仅检查系统安装路径；不会使用 PATH）".to_string(),
+        "No trusted PowerShell found (only system install paths are searched; PATH is never used)"
+            .to_string()
+    )
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -434,11 +488,13 @@ fn decode_console_bytes(bytes: &[u8]) -> String {
 
 fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
     let script = find_deploy_script().ok_or_else(|| {
-        "找不到 deploy-codex-protect.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string()
+        tr!(
+            "找不到 deploy-codex-protect.ps1（请从 DiskWatch 源码树运行或复制 tools/）".to_string(),
+            "deploy-codex-protect.ps1 not found (run from the DiskWatch source tree, or copy tools/)"
+                .to_string()
+        )
     })?;
-    let pwsh = which_pwsh().ok_or_else(|| {
-        "找不到受信任的 PowerShell（仅检查系统安装路径；不会使用 PATH）".to_string()
-    })?;
+    let pwsh = which_pwsh().ok_or_else(|| no_trusted_powershell())?;
     let mut cmd = std::process::Command::new(&pwsh);
     cmd.arg("-NoProfile")
         .arg("-ExecutionPolicy")
@@ -450,7 +506,12 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
     }
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("NO_COLOR", "1");
-    let out = cmd.output().map_err(|e| format!("无法启动 pwsh: {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        tr!(
+            format!("无法启动 pwsh: {e}"),
+            format!("cannot start pwsh: {e}")
+        )
+    })?;
     let stdout = decode_console_bytes(&out.stdout);
     let stderr = decode_console_bytes(&out.stderr);
     let raw = strip_ansi(&format!("{stdout}\n{stderr}"));
@@ -485,7 +546,10 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
         let _ = std::fs::write(&p, format!("{header}{full}\n"));
         p
     };
-    let log_hint = format!("完整日志: {}", log_path.display());
+    let log_hint = tr!(
+        format!("完整日志: {}", log_path.display()),
+        format!("full log: {}", log_path.display())
+    );
 
     if out.status.success() {
         let summary = full
@@ -496,9 +560,9 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
                 !t.is_empty() && !t.starts_with('[')
             })
             .unwrap_or(if undo {
-                "防护已撤销"
+                tr!("防护已撤销", "Protection reverted")
             } else {
-                "防护已部署"
+                tr!("防护已部署", "Protection deployed")
             });
         Ok(format!("{summary}\n{log_hint}"))
     } else {
@@ -511,13 +575,19 @@ fn run_deploy_codex_protect(undo: bool) -> Result<String, String> {
         let body = if full.chars().count() > 8000 {
             let take: String = full.chars().rev().take(6000).collect();
             let take: String = take.chars().rev().collect();
-            format!("...(前面省略)...\n{take}")
+            tr!(
+                format!("...(前面省略)...\n{take}"),
+                format!("...(earlier output omitted)...\n{take}")
+            )
         } else if full.is_empty() {
-            "(无脚本输出)".into()
+            tr!("(无脚本输出)", "(no script output)").to_string()
         } else {
             full
         };
-        Err(format!("部署失败 (exit {code})\n{log_hint}\n\n{body}"))
+        Err(tr!(
+            format!("部署失败 (exit {code})\n{log_hint}\n\n{body}"),
+            format!("Deploy failed (exit {code})\n{log_hint}\n\n{body}")
+        ))
     }
 }
 
@@ -634,9 +704,7 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             Response::ok_status(g.status.clone())
         }
         Request::Rank => Response::ok_rank(g.rank.snapshot()),
-        Request::RankWindow { window_sec } => {
-            Response::ok_rank(g.rank.snapshot_recent(window_sec))
-        }
+        Request::RankWindow { window_sec } => Response::ok_rank(g.rank.snapshot_recent(window_sec)),
         Request::RankReset => match g.rank.reset() {
             Ok(()) => Response::ok_msg("rank cleared"),
             Err(e) => Response::err(e.to_string()),
@@ -660,6 +728,7 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             match config.save() {
                 Ok(()) => {
                     g.cfg = config;
+                    i18n::set_lang(g.cfg.language);
                     g.status.persist_stats = g.cfg.persist_stats;
                     g.status.codex_notify = g.cfg.codex_notify;
                     g.status.silent_mode = g.cfg.silent_mode;
@@ -667,8 +736,10 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
                         || codex_has_logs_reparse(&g.cfg.codex_home);
                     g.status.etw_disk = g.cfg.etw_disk;
                     g.status.guardian.enabled = g.cfg.codex_hook_enabled;
+                    // Machine-readable: this line goes into GUI toasts as-is only
+                    // on failure, and both clients localise their own wording.
                     let extra = if etw_changed {
-                        " · etw_disk 已变（客户端可自动重启 daemon）"
+                        " · etw_disk changed (client may restart the daemon)"
                     } else {
                         ""
                     };
@@ -729,6 +800,7 @@ fn handle_request(shared: &Mutex<Shared>, req: Request) -> Response {
             Ok(c) => match validate_runtime_paths(&g.cfg, &c) {
                 Ok(()) => {
                     g.cfg = c;
+                    i18n::set_lang(g.cfg.language);
                     g.status.guardian.enabled = g.cfg.codex_hook_enabled;
                     Response::ok_msg("config reloaded")
                 }
@@ -855,9 +927,13 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--test-toast") {
         #[cfg(windows)]
         {
+            i18n::set_lang(Config::load().unwrap_or_default().language);
             toast::show(
-                "高频写盘",
-                "8.5MB/s 持续 5s\npwsh=7.9 | edge=0.3",
+                tr!("高频写盘", "Disk write burst"),
+                tr!(
+                    "8.5MB/s 持续 5s\npwsh=7.9 | edge=0.3",
+                    "8.5MB/s sustained 5s\npwsh=7.9 | edge=0.3"
+                ),
                 &["pwsh".into()],
             );
             info!("test toast sent (sender should be ACDF, not PowerShell)");
@@ -878,6 +954,9 @@ fn main() -> Result<()> {
         Ok(cfg) => (cfg, None),
         Err(error) => (Config::default(), Some(error.to_string())),
     };
+    // Notifications this process raises must speak the language the user picked
+    // in the GUI, so apply it before anything can toast.
+    i18n::set_lang(cfg.language);
     cfg.ensure_dirs()?;
     let log_path = cfg.log_path();
     let stats_path = cfg.stats_path();
@@ -940,6 +1019,9 @@ fn main() -> Result<()> {
     let mut etw_start_rx = etw_enabled.then(start_etw_async);
     let mut sampler = create_sampler_with_retry(&log_path).context("sampler")?;
     let mut alerts = AlertState::new();
+    // Distinguishes event keys across daemon restarts while keeping updates for
+    // one uninterrupted episode stable in the GUI.
+    let alert_session_id = chrono::Utc::now().timestamp_millis();
     let mut last_wl = Instant::now();
     let mut last_codex = Instant::now();
     let mut last_codex_names: Vec<String> = Vec::new();
@@ -983,7 +1065,10 @@ fn main() -> Result<()> {
 
         // Keep a wider PDH candidate set for conservative fallback attribution.
         match sampler.tick(RANK_PROCESS_LIMIT) {
-            Ok((snap, pdh_w, pdh_r)) => {
+            Ok(sample) => {
+                let snap = sample.disk;
+                let pdh_w = sample.top_writers;
+                let pdh_r = sample.top_readers;
                 // ETW counters accumulate until drained. Capping this interval
                 // after a slow/failed PDH tick inflates per-app rates and can
                 // create false threshold crossings.
@@ -1225,15 +1310,17 @@ fn main() -> Result<()> {
                         .join(", ");
 
                     if o.suppressed {
-                        append_log(
-                            &log_path,
-                            "SUPPRESS",
-                            &format!(
-                                "{kind} physical_w={:.1}MB/s physical_r={:.1}MB/s candidates={top_s}",
-                                o.avg_write_bps / (1024.0 * 1024.0),
-                                o.avg_read_bps / (1024.0 * 1024.0)
-                            ),
-                        );
+                        if o.is_new {
+                            append_log(
+                                &log_path,
+                                "SUPPRESS",
+                                &format!(
+                                    "{kind} physical_w={:.1}MB/s physical_r={:.1}MB/s candidates={top_s}",
+                                    o.avg_write_bps / (1024.0 * 1024.0),
+                                    o.avg_read_bps / (1024.0 * 1024.0)
+                                ),
+                            );
+                        }
                         continue;
                     }
 
@@ -1247,7 +1334,19 @@ fn main() -> Result<()> {
                         "pdh-suspect"
                     };
                     let alert_scope = if o.culprit.is_some() { "app" } else { "disk" };
-                    let lead = if let Some((name, pid)) = o.culprit.as_ref() {
+                    let culprit_pid = o.culprit.as_ref().map(|(_, pid)| *pid).unwrap_or(0);
+                    let event_id = format!(
+                        "{}-{}-{}-{}-{}",
+                        alert_session_id,
+                        kind,
+                        alert_scope,
+                        culprit_pid,
+                        o.started_at.timestamp_millis()
+                    );
+                    // The attribution is a machine token so the GUI can render
+                    // an alert in whatever language it is running in; the free
+                    // form list goes last because its value contains spaces.
+                    let culprit_token = o.culprit.as_ref().map(|(name, pid)| {
                         let culprit_mb = o
                             .tops
                             .first()
@@ -1260,35 +1359,61 @@ fn main() -> Result<()> {
                             })
                             .unwrap_or(0.0);
                         if *pid > 0 {
-                            format!("ETW确认 {name}({pid})={culprit_mb:.1}MB/s（持续期均值）")
+                            format!("{name}({pid})={culprit_mb:.1}MB/s")
                         } else {
-                            format!("ETW确认 {name}={culprit_mb:.1}MB/s（持续期均值）")
+                            format!("{name}={culprit_mb:.1}MB/s")
                         }
+                    });
+                    let attribution = match culprit_token.as_deref() {
+                        Some(culprit) => format!(" culprit={culprit}"),
+                        None if top_s.is_empty() => String::new(),
+                        None => format!(" top={top_s}"),
+                    };
+                    let lead = if let Some(culprit) = culprit_token.as_deref() {
+                        tr!(
+                            format!("ETW确认 {culprit}（持续期均值）"),
+                            format!("ETW-confirmed {culprit} (episode average)")
+                        )
                     } else if top_s.is_empty() {
-                        "未找到可信进程来源".into()
+                        tr!(
+                            "未找到可信进程来源".to_string(),
+                            "No reliable process attribution".to_string()
+                        )
                     } else if process_io_exact {
-                        format!("ETW观察来源: {top_s}")
+                        tr!(
+                            format!("ETW观察来源: {top_s}"),
+                            format!("ETW-observed sources: {top_s}")
+                        )
                     } else {
-                        format!("疑似来源: {top_s}")
+                        tr!(
+                            format!("疑似来源: {top_s}"),
+                            format!("Suspected sources: {top_s}")
+                        )
                     };
                     let msg = format!(
-                        "{kind} scope={alert_scope} source={process_source} {lead} physical_w={physical_w_mb:.1}MB/s physical_r={physical_r_mb:.1}MB/s iops={:.0} dur={}s",
-                        o.avg_write_iops, o.duration_sec
+                        "{kind} scope={alert_scope} source={process_source} event={event_id} physical_w={physical_w_mb:.1}MB/s physical_r={physical_r_mb:.1}MB/s iops={:.0} dur={}s{attribution}",
+                        o.avg_write_iops,
+                        o.duration_sec
                     );
-                    append_log(&log_path, "ALERT", &msg);
                     {
                         let mut g = shared.lock().unwrap();
-                        g.status.last_alert = Some(msg.clone());
-                        match o.kind {
-                            AlertKind::Write => g.status.alert_write_today += 1,
-                            AlertKind::Read => g.status.alert_read_today += 1,
+                        upsert_recent_alert(&mut g.status, &event_id, msg.clone(), o.is_new);
+                        if o.is_new {
+                            match o.kind {
+                                AlertKind::Write => g.status.alert_write_today += 1,
+                                AlertKind::Read => g.status.alert_read_today += 1,
+                            }
                         }
                     }
+                    if !o.is_new {
+                        continue;
+                    }
+                    append_log(&log_path, "ALERT", &msg);
                     let title = match (o.kind, o.culprit.is_some()) {
-                        (AlertKind::Write, true) => "单应用高频写盘",
-                        (AlertKind::Read, true) => "单应用扫盘",
-                        (AlertKind::Write, false) => "物理盘高频写入",
-                        (AlertKind::Read, false) => "物理盘高频读取",
+                        (AlertKind::Write, true) => tr!("单应用高频写盘", "App writing hard"),
+                        (AlertKind::Read, true) => tr!("单应用扫盘", "App scanning the disk"),
+                        (AlertKind::Write, false) => tr!("物理盘高频写入", "Disk write burst"),
+                        (AlertKind::Read, false) => tr!("物理盘高频读取", "Disk read burst"),
                     };
                     let exact_process = o.culprit.is_some();
                     let body = alert_toast_body(
@@ -1354,9 +1479,13 @@ fn main() -> Result<()> {
                 let found = scan_codex_logs(&home);
                 if !found.is_empty() && found != last_codex_names {
                     last_codex_names = found.clone();
-                    let msg = format!("检测到 logs: {}（仅提示，不屏蔽）", found.join(", "));
+                    let names = found.join(", ");
+                    let msg = tr!(
+                        format!("检测到 logs: {names}（仅提示，不屏蔽）"),
+                        format!("Found logs: {names} (notification only, nothing is blocked)")
+                    );
                     append_log(&log_path, "codex", &msg);
-                    try_toast("codex 写盘文件", &msg, &[]);
+                    try_toast(tr!("codex 写盘文件", "Codex log files on disk"), &msg, &[]);
                 }
                 if found.is_empty() {
                     last_codex_names.clear();
@@ -1408,6 +1537,44 @@ mod ipc_tests {
         assert!(body.contains("indexer(43)=42.0MB/s"));
         assert!(!body.contains("物理盘"));
         assert!(!body.contains("50.0"));
+    }
+
+    #[test]
+    fn alert_toast_body_follows_the_selected_language() {
+        let english = disk_watch_core::i18n::with_lang(disk_watch_core::Lang::En, || {
+            alert_toast_body("ETW-confirmed indexer(43)=42.0MB/s", 3, 1.0, 50.0, false)
+        });
+        assert!(english.contains("sustained 3s"));
+        assert!(english.contains("physical disk 1.0/50.0 MB/s"));
+
+        let chinese = disk_watch_core::i18n::with_lang(disk_watch_core::Lang::Zh, || {
+            alert_toast_body("ETW确认 indexer(43)=42.0MB/s", 3, 1.0, 50.0, false)
+        });
+        assert!(chinese.contains("持续 3s"));
+        assert!(chinese.contains("物理盘 1.0/50.0 MB/s"));
+    }
+
+    #[test]
+    fn recent_alert_update_replaces_duration_without_duplicating_row() {
+        let mut status = StatusSnapshot::default();
+        upsert_recent_alert(
+            &mut status,
+            "session-WRITE-app-42-1000",
+            "WRITE event=session-WRITE-app-42-1000 dur=3s".into(),
+            true,
+        );
+        upsert_recent_alert(
+            &mut status,
+            "session-WRITE-app-42-1000",
+            "WRITE event=session-WRITE-app-42-1000 dur=8s".into(),
+            false,
+        );
+        assert_eq!(status.recent_alerts.len(), 1);
+        assert!(status.recent_alerts[0].contains("dur=8s"));
+        assert_eq!(
+            status.last_alert.as_deref(),
+            Some(status.recent_alerts[0].as_str())
+        );
     }
 
     #[test]
