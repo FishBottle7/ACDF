@@ -1,17 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 210" width="900" height="210" role="img" aria-label="ACDF — Anti Codex Disk Fxxk">
-  <rect width="900" height="210" fill="#F6F7FA"/>
+  <rect width="900" height="210" fill="#FFFFFF"/>
 
-  <g transform="translate(64 52)">
+  <g transform="translate(140 63)">
     <rect width="84" height="84" rx="25" fill="#2B5AE0"/>
     <path d="M25 0h34a25 25 0 0 1 25 25v17H0V25A25 25 0 0 1 25 0z" fill="#FFFFFF" opacity="0.08"/>
     <circle cx="42" cy="42" r="22.7" fill="none" stroke="#FFFFFF" stroke-width="7.1"/>
     <circle cx="42" cy="42" r="6.7" fill="#FFFFFF"/>
-  </g>
-
-  <g font-family="'Segoe UI', Inter, system-ui, sans-serif">
-    <text x="180" y="104" font-size="56" font-weight="700" fill="#13151A" letter-spacing="-0.5">ACDF</text>
-    <text x="182" y="130" font-size="12.5" font-weight="600" fill="#858C98" letter-spacing="3.2">ANTI CODEX DISK FXXK</text>
-    <rect x="182" y="150" width="36" height="3" fill="#2B5AE0"/>
-    <text x="182" y="184" font-size="17" fill="#484E59">Windows disk-write watchdog for AI coding agents</text>
+    <text x="118" y="60" font-family="'Segoe UI', Inter, system-ui, sans-serif" font-size="52" font-weight="700" fill="#0D0F13" letter-spacing="-1"><tspan fill="#2B5AE0">A</tspan>nti <tspan fill="#2B5AE0">C</tspan>odex <tspan fill="#2B5AE0">D</tspan>isk <tspan fill="#2B5AE0">F</tspan>xxk</text>
   </g>
 </svg>

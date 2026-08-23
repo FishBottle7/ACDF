@@ -1,10 +1,10 @@
 # ACDF 部署器 (用户安装 / 卸载)
 #
 # 用法 (普通用户权限即可; ETW 最高权限任务需管理员同意一次):
-#   pwsh -File Install.ps1                  # 交互式向导, 推荐
+#   pwsh -File Install.ps1                  # 交互式向导, 推荐 (ETW 默认开, 会 UAC 一次)
 #   pwsh -File Install.ps1 -Silent -Persist # 静默安装并开启 PersistStats
-#   pwsh -File Install.ps1 -EtwDisk         # 开实验 ETW + 登录最高权限任务(需 UAC 一次)
-#   pwsh -File Install.ps1 -Uninstall       # 卸载
+#   pwsh -File Install.ps1 -NoEtwDisk       # 不开 ETW (普通权限, 无 UAC)
+#   pwsh -File Install.ps1 -Uninstall       # 完整卸载 (停进程/任务/协议/PATH/文件)
 
 [CmdletBinding()]
 param(
@@ -15,8 +15,8 @@ param(
     [switch]$NoTray,           # 不创建开机自启, 仅 GUI
     [switch]$CodexLogsRam,     # 开启 logs_* → 小容量盘/内存后端 + 登录 Ensure
     [switch]$NoCodexLogsRam,
-    [switch]$EtwDisk,          # 实验 ETW 磁盘追踪 + 计划任务 RunLevel Highest
-    [switch]$NoEtwDisk
+    [switch]$EtwDisk,
+    [switch]$NoEtwDisk         # 关闭 ETW 磁盘追踪 (默认开启)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -366,9 +366,50 @@ function Uninstall-Shortcuts {
     }
 }
 
+# 用户级 PATH: 让 acdf.exe 在任何终端直接可用
+function Get-AcdfCliDir {
+    foreach ($rel in @('rust\target\release', 'rust\target\debug')) {
+        $dir = Join-Path $root $rel
+        if (Test-Path -LiteralPath (Join-Path $dir 'acdf.exe')) { return $dir }
+    }
+    return $null
+}
+
+function Add-AcdfToPath {
+    param([string]$Dir)
+    if (-not $Dir) { Write-Step "未找到 acdf.exe, 跳过 PATH 注册"; return }
+    $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @($userPath -split ';' | Where-Object { $_ })
+    if ($parts -icontains $Dir) { Write-Step "用户 PATH 已包含 $Dir"; return }
+    $new = (@($parts) + $Dir) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $new, 'User')
+    Write-Ok "已写入用户 PATH: $Dir"
+    Write-Host "        新开的终端可直接运行 acdf.exe (已经开着的窗口要重开)" -ForegroundColor DarkGray
+}
+
+function Remove-AcdfFromPath {
+    param([string]$Dir)
+    if (-not $Dir) { return }
+    $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
+    $entries = @($userPath -split ';' | Where-Object { $_ })
+    $kept = @($entries | Where-Object { $_.TrimEnd('\') -ine $Dir.TrimEnd('\') })
+    if ($kept.Count -eq $entries.Count) { return }
+    [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+    Write-Step "已从用户 PATH 移除: $Dir"
+}
+
 # ============ 主流程 ============
 if ($Uninstall) {
     Write-Host "ACDF 卸载中..." -ForegroundColor Yellow
+
+    # 先停进程, 否则文件被占用
+    foreach ($proc in @(Get-Process -Name 'acdf-daemon', 'acdf-gui', 'acdf-guardian' -ErrorAction SilentlyContinue)) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+            Write-Step "已停止 $($proc.ProcessName) (pid $($proc.Id))"
+        } catch {}
+    }
+
     $deploy = Join-Path $root 'tools\deploy-codex-protect.ps1'
     if (Test-Path -LiteralPath $deploy) {
         try {
@@ -379,9 +420,42 @@ if ($Uninstall) {
     }
     Unregister-ScheduledTaskDiskWatch
     Unregister-Protocol
+
+    $aumid = 'HKCU:\Software\Classes\AppUserModelId\ACDF.App'
+    if (Test-Path -LiteralPath $aumid) {
+        Remove-Item -LiteralPath $aumid -Recurse -Force
+        Write-Step "已移除 Toast AUMID 注册"
+    }
+
     Uninstall-Shortcuts
-    Write-Host ""
-    Write-Host "卸载完成. 数据文件保留在:`n  $env:LOCALAPPDATA\ACDF`n如需彻底删除, 手动删除该目录." -ForegroundColor Green
+    Remove-AcdfFromPath -Dir (Get-AcdfCliDir)
+
+    # 删除程序文件 (源码检出保留, 只清发布布局)
+    if (Test-Path -LiteralPath (Join-Path $root 'rust\Cargo.toml')) {
+        Write-Step "检测到源码目录, 保留文件: $root"
+    } else {
+        try {
+            Set-Location -LiteralPath ([IO.Path]::GetTempPath())
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop
+            Write-Step "已删除程序目录: $root"
+        } catch {
+            Write-Warning "删除程序目录失败: $($_.Exception.Message)"
+        }
+    }
+
+    $dataDir = Join-Path $env:LOCALAPPDATA 'ACDF'
+    $purgeData = $false
+    if (-not $Silent) {
+        $ans = Read-Host "是否同时删除数据与历史 ($dataDir)? [y/N]"
+        $purgeData = ($ans -eq 'Y' -or $ans -eq 'y')
+    }
+    if ($purgeData) {
+        Remove-Item -LiteralPath $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Step "已删除数据目录: $dataDir"
+    } else {
+        Write-Host ""
+        Write-Host "卸载完成. 数据保留在:`n  $dataDir`n如需彻底清理, 手动删除该目录." -ForegroundColor Green
+    }
     return
 }
 
@@ -398,12 +472,24 @@ if (-not $Silent -and -not $Persist) {
     $Persist = ($answer -ne 'N' -and $answer -ne 'n')
 }
 
+# 开机自启勾选 (-Silent 默认自启; -NoScheduledTask / -NoTray 强制关闭)
+$autostart = $true
+if (-not $Silent) {
+    Write-Host ""
+    Write-Host "是否开机自启? (登录后自动启动监控 daemon 与托盘 GUI)" -ForegroundColor Yellow
+    $as = Read-Host "  开机自启? [Y/N] (默认=Y)"
+    if ($as -eq 'N' -or $as -eq 'n') { $autostart = $false }
+}
+if (-not $autostart) {
+    $NoScheduledTask = $true
+    $NoTray = $true
+}
+
 # codex_notify / logs ram / etw (no hard shield)
 $logsRamOn = $false
 if ($CodexLogsRam) { $logsRamOn = $true }
 if ($NoCodexLogsRam) { $logsRamOn = $false }
-$etwOn = $false
-if ($EtwDisk) { $etwOn = $true }
+$etwOn = $true                    # ETW 默认开启
 if ($NoEtwDisk) { $etwOn = $false }
 
 if (-not $Silent) {
@@ -423,11 +509,11 @@ if (-not $Silent) {
     }
     if (-not $EtwDisk -and -not $NoEtwDisk) {
         Write-Host ""
-        Write-Host "是否开启 ETW 磁盘追踪? (更准的字节排行)" -ForegroundColor Yellow
+        Write-Host "是否开启 ETW 磁盘追踪? (更准的字节排行, 默认开)" -ForegroundColor Yellow
         Write-Host "  需要: 安装时 UAC 一次 → 计划任务「最高权限」登录自启，之后不再弹 UAC"
-        Write-Host "  默认关: 普通用户 PDH 即可；ETW 失败会自动回退 PDH"
-        $ew = Read-Host "  开启 ETW + 最高权限自启? [Y/N] (默认=N)"
-        $etwOn = ($ew -eq 'Y' -or $ew -eq 'y')
+        Write-Host "  关闭: 普通用户 PDH 即可；ETW 失败也会自动回退 PDH"
+        $ew = Read-Host "  开启 ETW + 最高权限自启? [Y/N] (默认=Y)"
+        $etwOn = ($ew -ne 'N' -and $ew -ne 'n')
     }
 } else {
     $shieldOn = $false
@@ -486,14 +572,17 @@ if (-not $NoTray) {
 Write-Step "3. 开始菜单快捷方式"
 $menuDir = Install-Shortcuts
 
-Write-Step "4. Codex logs RAM / 自动 Ensure"
+Write-Step "4. 用户 PATH (acdf.exe 全局可用)"
+Add-AcdfToPath -Dir (Get-AcdfCliDir)
+
+Write-Step "5. Codex logs RAM / 自动 Ensure"
 if ($logsRamOn) {
     $null = Install-CodexLogsRam
 } else {
     Write-Step "已跳过 logs RAM (可用 -CodexLogsRam 或 tools\codex-logs-ram.ps1 -Enable -InstallStartup)"
 }
 
-Write-Step "5. 确认配置 %LOCALAPPDATA%\ACDF\config.json"
+Write-Step "6. 确认配置 %LOCALAPPDATA%\ACDF\config.json"
 Write-Ok "已写入: $cfgPath"
 
 $gui = Get-AcdfGuiPath
