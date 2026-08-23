@@ -57,7 +57,7 @@ The byte count of the process is obtained from the kernel ETW, which is similar 
 </tr>
 </table>
 
-## Settings, in either language
+## Settings
 
 <p align="center">
   <img src="assets/en/settings.png" alt="ACDF settings: sampling, thresholds, language, startup" width="920">
